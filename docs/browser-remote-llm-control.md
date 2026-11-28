@@ -22,7 +22,7 @@ The MCP server is not exposed publicly. Electron starts a loopback-only bridge w
 
 The initial tool surface is `list_tabs`, `get_active_tab`, `get_tab_info`, `open_tab`, `focus_tab`, `close_tab`, `navigate_tab`, `wait_for_load`, `wait_for_element`, `batch_read_tabs`, `read_page_text`, `find_page_text`, `query_selector_all`, `click_element`, `type_into`, `scroll_page`, `search_site`, `extract_search_results`, `create_artifact`, `list_artifacts`, `open_artifact`, and `download_artifact`.
 
-OpenCode must be installed and authenticated separately. The browser writes ephemeral, app-owned OpenCode configuration under its user-data directory; credentials stay in OpenCode's own credential store. Its generated browser agent denies inherited shell, filesystem, web, and unrelated MCP tools; it allows inspection, navigation, clicks, typing, and app-owned artifact creation by default while requiring OpenCode approval for closing tabs, site search, and downloads. The model setting applies when a session starts. Hiding the terminal keeps that session alive, while Stop or closing the browser window cancels bridge work and ends the owned process group. Set `OPENCODE_TERMINAL_ENABLED=false` to disable this rollout path.
+OpenCode must be installed and authenticated separately. Orbit writes its OpenCode configuration when a terminal starts. The browser agent can inspect and navigate pages, search sites, interact with tabs, and create app-owned artifacts. Downloading an artifact requires approval because it writes outside the artifact workspace. The selected model applies when a session starts. Hide keeps the session running. Close cancels queued browser work and ends the terminal process. Set `OPENCODE_TERMINAL_ENABLED=false` to disable OpenAgent.
 
 ## Runtime Flow
 

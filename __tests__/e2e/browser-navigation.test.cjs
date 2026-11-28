@@ -9,10 +9,11 @@ const {_electron: electron} = require('playwright');
 describe('Orbit desktop navigation and sessions', {timeout: 60000}, () => {
   let app, page, profile, server, baseUrl;
   const root = path.resolve(__dirname, '../..');
+  const artifactId = '4e8d54e7-20a9-443e-920b-4bed5201445b';
 
   async function launch() {
     app = await electron.launch({
-      args: [root], cwd: root, timeout: 30000,
+      args: [root, '--orbit-profile=legacy-profile'], cwd: root, timeout: 30000,
       env: {...process.env, ORBIT_USER_DATA_DIR: profile, OPENCODE_TERMINAL_ENABLED: 'false'}
     });
     page = await app.firstWindow();
@@ -32,11 +33,33 @@ describe('Orbit desktop navigation and sessions', {timeout: 60000}, () => {
 
   before(async () => {
     profile = await fs.mkdtemp(path.join(os.tmpdir(), 'orbit-desktop-test-'));
+    const artifactDirectory = path.join(profile, 'opencode-artifacts');
+    await fs.mkdir(artifactDirectory);
+    await fs.writeFile(path.join(artifactDirectory, artifactId),
+      '<h1>Interactive report</h1><script>window.reportInteractive = true;</script>');
+    await fs.writeFile(path.join(artifactDirectory, 'manifest.json'), JSON.stringify({
+      version: 1, artifacts: [{id: artifactId, name: 'security.html', contentType: 'text/html', createdAt: new Date().toISOString()}]
+    }));
     // Keep desktop tests deterministic and offline; signed fetching is covered in unit tests.
     await fs.writeFile(path.join(profile, 'update-check-state.json'), JSON.stringify({
       lastAttempt: Date.now(), dismissed: [], cached: null
     }));
     server = http.createServer((request, response) => {
+      if (request.url === '/find') {
+        response.writeHead(200, {'Content-Type': 'text/html'});
+        response.end('<title>Find test</title><p>findneedle one</p><p>findneedle two</p><p>findneedle three</p>');
+        return;
+      }
+      if (request.url.startsWith('/download/')) {
+        const contents = request.url.slice('/download/'.length);
+        response.writeHead(200, {
+          'Content-Disposition': 'attachment; filename="1.txt"',
+          'Content-Type': 'text/plain',
+          'Content-Length': Buffer.byteLength(contents)
+        });
+        response.end(contents);
+        return;
+      }
       const title = request.url === '/second' ? 'Second page' : 'First page';
       response.writeHead(200, {'Content-Type': 'text/html'});
       response.end(`<title>${title}</title><h1>${title}</h1><a href="/second">Next page</a>`);
@@ -56,7 +79,11 @@ describe('Orbit desktop navigation and sessions', {timeout: 60000}, () => {
 
   beforeEach(async () => {
     await app.evaluate(({app, BrowserWindow}) => {app.focus({steal: true}); BrowserWindow.getAllWindows()[0].focus();});
-    await page.evaluate(() => window.workspacePanel.switchSession());
+    await page.evaluate(() => {
+      document.getElementById('toolbar-more-menu').open = false;
+      window.terminalPanel.hide();
+      return window.workspacePanel.switchSession();
+    });
     if (await page.locator('#workspace-dialog').evaluate(dialog => dialog.open)) {
       await page.getByRole('button', {name: 'Close', exact: true}).click();
     }
@@ -64,6 +91,12 @@ describe('Orbit desktop navigation and sessions', {timeout: 60000}, () => {
 
   test('starts with a visible window and an automatically saved session', async () => {
     assert.equal(await page.title(), 'Orbit Browser');
+    assert.equal(await page.locator('#profiles-btn, #profiles-dialog, #profile-network-status').count(), 0);
+    assert.equal(await app.evaluate(({app}) => app.getPath('userData')), profile);
+    assert.match(await page.evaluate(async () => {
+      try { await window.electronAPI.invoke('profiles-state'); return ''; }
+      catch (error) { return error.message; }
+    }), /invalid|not allowed/i);
     assert.equal(await app.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows()[0].isVisible()), true);
     assert.equal(await page.locator('.tab').count(), 1);
     const saved = await page.evaluate(async () => {
@@ -74,14 +107,113 @@ describe('Orbit desktop navigation and sessions', {timeout: 60000}, () => {
     assert.equal(saved.session.tabs[0].url, 'about:blank');
   });
 
+  test('saves simultaneous downloads with the same filename and clears them after completion', async () => {
+    const directory = path.join(profile, 'downloads');
+    await fs.mkdir(directory);
+    await fs.writeFile(path.join(directory, '1.txt'), 'existing');
+    await app.evaluate(({app}, directory) => app.setPath('downloads', directory), directory);
+    await page.evaluate(url => window.tabManager.createTab(url), baseUrl);
+    await waitForGuest('document.title', title => title === 'First page');
+    const guestId = await page.evaluate(() => window.tabManager.getActiveWebview().getWebContentsId());
+    await app.evaluate(({webContents}, {guestId, baseUrl}) => {
+      for (const value of ['first', 'second', 'third']) webContents.fromId(guestId).downloadURL(baseUrl + '/download/' + value);
+    }, {guestId, baseUrl});
+
+    await page.waitForFunction(() => document.querySelectorAll('.download-status__item--completed').length === 3);
+    assert.equal(await fs.readFile(path.join(directory, '1.txt'), 'utf8'), 'existing');
+    const saved = await Promise.all([1, 2, 3].map(index => fs.readFile(path.join(directory, `1 (${index}).txt`), 'utf8')));
+    assert.deepEqual(saved.sort(), ['first', 'second', 'third']);
+    await page.getByRole('button', {name: 'Hide download panel'}).click();
+    assert.equal(await page.locator('#download-status-bar').isHidden(), true);
+    await page.locator('#toolbar-more-menu summary').click();
+    await page.locator('#show-downloads-btn').press('Enter');
+    await page.getByRole('button', {name: 'Clear finished downloads'}).press('Enter');
+    await page.locator('#download-status-bar').waitFor({state: 'hidden'});
+    assert.equal((await fs.readdir(directory)).length, 4);
+  });
+
+  test('Ctrl+F with focus in the webpage finds matches in the active tab', async () => {
+    await page.evaluate(url => window.tabManager.createTab(url), baseUrl + '/find');
+    await waitForGuest('document.title', title => title === 'Find test');
+    const id = await page.evaluate(() => window.tabManager.getActiveWebview().getWebContentsId());
+    await app.evaluate(({webContents}, id) => {
+      const guest = webContents.fromId(id);
+      guest.focus();
+      guest.sendInputEvent({ type: 'keyDown', keyCode: 'F', modifiers: ['control'] });
+      guest.sendInputEvent({ type: 'keyUp', keyCode: 'F', modifiers: ['control'] });
+    }, id);
+    const input = page.getByRole('searchbox', {name: 'Find in page'});
+    await input.fill('findneedle');
+    const waitForCount = expected => page.waitForFunction(
+      text => document.querySelector('#page-find-count').textContent === text, expected
+    );
+    await waitForCount('1 of 3');
+    await input.press('Enter');
+    await waitForCount('2 of 3');
+    await input.press('Shift+Enter');
+    await waitForCount('1 of 3');
+    await input.fill('no such match');
+    await waitForCount('No matches');
+    await input.press('Escape');
+    assert.equal(await input.isHidden(), true);
+    await page.evaluate(url => window.tabManager.createTab(url), baseUrl + '/second');
+    await waitForGuest('document.title', title => title === 'Second page');
+    await page.locator('#url-input').focus();
+    await app.evaluate(({BrowserWindow}) => {
+      const host = BrowserWindow.getAllWindows()[0].webContents;
+      const modifiers = [process.platform === 'darwin' ? 'meta' : 'control'];
+      host.sendInputEvent({ type: 'keyDown', keyCode: 'F', modifiers });
+      host.sendInputEvent({ type: 'keyUp', keyCode: 'F', modifiers });
+    });
+    await input.fill('findneedle');
+    await waitForCount('No matches');
+    await input.press('Escape');
+  });
+
+  test('Ctrl+click on an OpenAgent hyperlink opens a managed tab with Find in Page', async () => {
+    const counts = await page.evaluate(async url => {
+      const terminal = window.terminalPanel;
+      terminal.showTerminal();
+      terminal.xterm.reset();
+      const hyperlink = `\x1b]8;;${url}\x07Open example\x1b]8;;\x07`;
+      await new Promise(resolve => terminal.xterm.write(hyperlink, resolve));
+      return { tabs: window.tabManager.tabs.length };
+    }, baseUrl + '/find');
+    const row = page.locator('#opencode-terminal .xterm-rows > div').filter({hasText: 'Open example'});
+    await row.waitFor();
+    const box = await row.boundingBox();
+    await page.mouse.move(box.x + 20, box.y + box.height / 2);
+    await page.keyboard.down('Control');
+    try {
+      await page.mouse.click(box.x + 20, box.y + box.height / 2);
+    } finally {
+      await page.keyboard.up('Control');
+    }
+    await waitForGuest('document.title', title => title === 'Find test');
+    assert.equal(await page.evaluate(() => window.tabManager.tabs.length), counts.tabs + 1);
+    assert.equal(await app.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows().length), 1);
+    await page.locator('#terminal-hide-btn').click();
+    const id = await page.evaluate(() => window.tabManager.getActiveWebview().getWebContentsId());
+    await app.evaluate(({webContents}, id) => {
+      const guest = webContents.fromId(id);
+      guest.focus();
+      guest.sendInputEvent({type: 'keyDown', keyCode: 'F', modifiers: ['control']});
+      guest.sendInputEvent({type: 'keyUp', keyCode: 'F', modifiers: ['control']});
+    }, id);
+    const input = page.getByRole('searchbox', {name: 'Find in page'});
+    await input.fill('findneedle');
+    await page.waitForFunction(() => document.querySelector('#page-find-count').textContent === '1 of 3');
+    await input.press('Escape');
+  });
+
   test('displays update notices in the main window and Settings and dismisses both', async () => {
     const state = await page.evaluate(() => window.electronAPI.invoke('updates-get-state'));
     assert.equal(state.currentVersion, `v${require('../../package.json').version}`);
     // Exercise the real preload event and UI without replacing the production signing key.
     await app.evaluate(({BrowserWindow}) => {
       BrowserWindow.getAllWindows()[0].webContents.send('updates-status', {
-        currentVersion: 'v1.0.3',
-        update: { version: 'v1.0.4', downloadUrl: 'https://cookthisapp.com/download' }
+        currentVersion: 'v1.1.0',
+        update: { version: 'v1.1.1', downloadUrl: 'https://cookthisapp.com/download' }
       });
     });
     const mainNotice = page.locator('.update-notice--main');
@@ -189,31 +321,58 @@ describe('Orbit desktop navigation and sessions', {timeout: 60000}, () => {
     assert.ok(result.failures.every(result => result.ok === false && result.error.code === 'unsafe_url_scheme'));
   });
 
-  test('interactive HTML artifacts have an opaque origin and cannot reach their local tool API', async () => {
-    const url = await app.evaluate(async ({app}) => {
-      const {createRequire} = process.getBuiltinModule('node:module');
-      const localRequire = createRequire(app.getAppPath() + '/package.json');
-      const ArtifactService = localRequire('./artifact-service');
-      const directory = app.getPath('userData') + '/security-artifact-test';
-      const service = new ArtifactService({app: {getPath: () => directory}, requestBrowserTool: async () => ({ok: true})});
-      globalThis.__securityArtifactService = service;
-      await service.start();
-      const created = await service.create({name: 'security.html', content: '<h1>Interactive report</h1><script>window.reportInteractive = true;</script>', contentType: 'text/html'});
-      return created.artifact.viewUrl;
+  test('OpenAgent groups research and results and keeps the result after cleanup', async () => {
+    const outcome = await page.evaluate(async ({ baseUrl, artifactId }) => {
+      const dispatcher = window.browserToolDispatcher;
+      const task = { _taskId: 'task-a', _taskName: 'Weekly research' };
+      const original = window.tabManager.getActiveTab().id;
+      const research = await dispatcher.execute('open_tab', { ...task, url: baseUrl });
+      const result = await dispatcher.execute('open_tab', {
+        ...task,
+        url: `http://127.0.0.1:1/artifact/${artifactId}/${'a'.repeat(32)}/view`
+      });
+      const group = id => window.tabManager.getTabById(id)?.group || '';
+      const groups = [group(original), group(research.data.id), group(result.data.id)];
+      const cleanup = await dispatcher.execute('cleanup_task_tabs', { taskId: task._taskId });
+      return { groups, closed: cleanup.data.closedTabIds, research: research.data.id,
+        originalStillOpen: !!window.tabManager.getTabById(original), resultGroup: group(result.data.id) };
+    }, {baseUrl, artifactId});
+    assert.deepEqual(outcome.groups, ['', 'Weekly research', 'Weekly research']);
+    assert.deepEqual(outcome.closed, [outcome.research]);
+    assert.equal(outcome.originalStillOpen, true);
+    assert.equal(outcome.resultGroup, 'Weekly research');
+    await waitForGuest('window.reportInteractive', value => value === true);
+  });
+
+  test('pinned interactive artifacts reopen after restart and keep their sandbox', async () => {
+    const staleUrl = `http://127.0.0.1:1/artifact/${artifactId}/${'a'.repeat(32)}/view`;
+    const reference = `browser://artifact/${artifactId}`;
+    await page.evaluate(url => {
+      const id = window.tabManager.createTab(url, {deferLoad: true, activate: false});
+      window.tabManager.setTabGroup(id, 'CookThisApp');
+      window.tabManager.switchToTab(id);
+    }, staleUrl);
+    await waitForGuest('window.reportInteractive', value => value === true);
+    const firstAddress = await page.evaluate(() => window.tabManager.getActiveTab().loadUrl);
+    assert.notEqual(firstAddress, staleUrl);
+    await page.evaluate(() => window.workspacePanel.autosave());
+    await app.close();
+    await launch();
+    await waitForGuest('window.reportInteractive', value => value === true);
+    const active = await page.evaluate(() => {
+      const {url, loadUrl, group} = window.tabManager.getActiveTab();
+      return {url, loadUrl, group};
     });
-    try {
-      await page.evaluate(url => window.tabManager.createTab(url), url);
-      await waitForGuest('window.reportInteractive', value => value === true);
-      const result = await page.evaluate(() => window.tabManager.getActiveWebview().executeJavaScript(`(async () => {
-        let access;
-        try { await fetch(new URL('/tool', location.href), {method: 'POST', body: '{}'}); access = 'allowed'; }
-        catch { access = 'blocked'; }
-        return {origin: window.origin, native: typeof window.electronAPI, interactive: window.reportInteractive, access};
-      })()`));
-      assert.deepEqual(result, {origin: 'null', native: 'undefined', interactive: true, access: 'blocked'});
-    } finally {
-      await app.evaluate(async () => {await globalThis.__securityArtifactService.stop(); delete globalThis.__securityArtifactService;});
-    }
+    assert.equal(active.url, reference);
+    assert.equal(active.group, 'CookThisApp');
+    assert.notEqual(active.loadUrl, firstAddress);
+    const result = await page.evaluate(() => window.tabManager.getActiveWebview().executeJavaScript(`(async () => {
+      let access;
+      try { await fetch(new URL('/tool', location.href), {method: 'POST', body: '{}'}); access = 'allowed'; }
+      catch { access = 'blocked'; }
+      return {origin: window.origin, native: typeof window.electronAPI, interactive: window.reportInteractive, access};
+    })()`));
+    assert.deepEqual(result, {origin: 'null', native: 'undefined', interactive: true, access: 'blocked'});
   });
 
   test('recovery pages have a narrow bridge that disappears when the original page is recovered', async () => {

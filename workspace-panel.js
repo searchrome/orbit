@@ -10,6 +10,11 @@ export default class WorkspacePanel {
     this.saveState = 'Starting session…';
     this.groupsDialog = document.getElementById('groups-dialog');
     this.screen = 'sessions';
+    document.getElementById('collapse-all-groups')?.addEventListener('click', () => {
+      this.tabs.collapseAllGroups();
+      this.expandedSessions.clear();
+      if (this.dialog.open) void this.run(() => this.render());
+    });
     this.bindSidebarResize();
     this.bindTabSearch();
     this.dialog = document.getElementById('workspace-dialog');

@@ -22,13 +22,15 @@ function normalizeDock(value) {
 }
 
 export default class TerminalPanel {
-    constructor({ onBrowserControlChange = null } = {}) {
+    constructor({ onBrowserControlChange = null, onOpenLink = null } = {}) {
         this.panel = document.getElementById('terminal-panel');
         this.terminalHost = document.getElementById('opencode-terminal');
         this.statusNode = document.getElementById('terminal-status');
         this.modelDisplay = document.getElementById('terminal-model-display');
         this.newSessionButton = document.getElementById('terminal-new-session-btn');
-        this.stopButton = document.getElementById('terminal-stop-btn');
+        this.sessionDialog = document.getElementById('opencode-sessions-dialog');
+        this.currentSessionButton = document.getElementById('opencode-session-current');
+        this.hideButton = document.getElementById('terminal-hide-btn');
         this.closeButton = document.getElementById('terminal-close-btn');
         this.resizer = document.getElementById('terminal-resizer');
         this.dockBottomButton = document.getElementById('terminal-dock-bottom-btn');
@@ -47,6 +49,7 @@ export default class TerminalPanel {
         this.enabled = true;
         this.browserControlActive = false;
         this.onBrowserControlChange = onBrowserControlChange;
+        this.onOpenLink = onOpenLink;
 
         if (!this.panel || !this.terminalHost || !this.modelDisplay) return;
 
@@ -66,6 +69,13 @@ export default class TerminalPanel {
             fontSize: 13,
             lineHeight: 1.15,
             scrollback: 5_000,
+            linkHandler: {
+                activate: (event, url) => {
+                    if (event.button !== 0) return;
+                    event.preventDefault();
+                    this.onOpenLink?.(url);
+                }
+            },
             theme: { background: '#0d1117', foreground: '#d1d5db', cursor: '#e2e8f0', selectionBackground: '#334155' }
         });
         this.fitAddon = new window.FitAddon.FitAddon();
@@ -85,9 +95,15 @@ export default class TerminalPanel {
     bindEvents() {
         window.electronAPI.on('opencode-terminal-output', (data) => this.xterm?.write(String(data || '')));
         window.electronAPI.on('opencode-terminal-status', (status) => this.handleStatus(status || {}));
-        this.closeButton?.addEventListener('click', () => this.hide());
-        this.stopButton?.addEventListener('click', () => this.stop());
-        this.newSessionButton?.addEventListener('click', () => this.startNewSession());
+        this.closeButton?.addEventListener('click', () => this.close());
+        this.hideButton?.addEventListener('click', () => this.hide());
+        this.newSessionButton?.addEventListener('click', () => this.openSessionPicker());
+        document.getElementById('opencode-sessions-close')?.addEventListener('click', () => this.sessionDialog.close());
+        document.getElementById('opencode-session-create')?.addEventListener('click', () => this.chooseSession());
+        this.currentSessionButton?.addEventListener('click', () => {
+            this.sessionDialog.close();
+            this.showTerminal();
+        });
         this.dockBottomButton?.addEventListener('click', () => this.setDock('bottom', true));
         this.dockLeftButton?.addEventListener('click', () => this.setDock('left', true));
         window.addEventListener('opencode-settings-saved', (event) => this.setModel(event.detail?.model));
@@ -96,7 +112,7 @@ export default class TerminalPanel {
 
     async loadSettings() {
         try {
-            const settings = await window.electronAPI.invoke('opencode-terminal-get-settings');
+            const settings = await window.electronAPI.invoke('opencode-terminal-get-settings', {layoutOnly: true});
             this.setModel(settings.model);
             this.setDrawerHeight(settings.drawerHeight || DEFAULT_DRAWER_HEIGHT, false);
             this.setDrawerWidth(settings.drawerWidth || DEFAULT_DRAWER_WIDTH, false);
@@ -131,16 +147,108 @@ export default class TerminalPanel {
     async show() {
         if (!this.panel || !this.enabled) return;
         await this.settingsReady;
+        await this.openSessionPicker();
+    }
+
+    showTerminal() {
         document.body.classList.add('terminal-open');
         this.panel.hidden = false;
         this.fitTerminal();
         this.xterm?.focus();
-        await this.startIfNeeded();
+    }
+
+    async chooseSession(resumeId) {
+        this.sessionDialog.close();
+        this.showTerminal();
+        await this.startNewSession(resumeId);
+    }
+
+    async openSessionPicker() {
+        if (!this.enabled || !this.sessionDialog || this.sessionDialog.open) return;
+        if (this.currentSessionButton) this.currentSessionButton.hidden = !['running', 'starting'].includes(this.state);
+        this.sessionDialog.showModal();
+        await this.refreshSessionPicker();
+    }
+
+    async refreshSessionPicker() {
+        const status = document.getElementById('opencode-sessions-status');
+        const list = document.getElementById('opencode-sessions-list');
+        status.textContent = 'Loading saved sessions…';
+        list.replaceChildren();
+        try {
+            const { sessions, running } = await window.electronAPI.invoke('opencode-saved-sessions-list');
+            if (!this.sessionDialog.open) return;
+            if (this.currentSessionButton) this.currentSessionButton.hidden = !running && this.state !== 'starting';
+            status.textContent = running ? 'Choosing another session stops the current one.'
+                : sessions.length ? '' : 'No saved OpenCode sessions.';
+            for (const session of sessions) {
+                const row = document.createElement('li');
+                row.dataset.sessionId = session.id;
+                const open = document.createElement('button');
+                open.type = 'button';
+                open.className = 'toolbar-btn opencode-session-open';
+                open.textContent = session.title;
+                if (session.updated) {
+                    const date = document.createElement('small');
+                    date.textContent = new Date(session.updated).toLocaleString();
+                    open.append(date);
+                }
+                open.addEventListener('click', () => this.chooseSession(session.id));
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'toolbar-btn';
+                remove.textContent = '🗑';
+                remove.setAttribute('aria-label', `Delete ${session.title}`);
+                remove.addEventListener('click', async () => {
+                    const hadFocus = document.activeElement === remove;
+                    remove.disabled = true;
+                    try {
+                        const result = await window.electronAPI.invoke('opencode-saved-session-delete', { id: session.id });
+                        if (result.closedSession) {
+                            this.handleStatus({ state: 'stopped' });
+                            this.hide();
+                        }
+                        if (!result.deleted || !this.sessionDialog.open) return;
+                        // The dialog may have been reopened while deletion was pending.
+                        const deletedRow = [...list.children].find(item => item.dataset.sessionId === session.id);
+                        if (!deletedRow) return;
+                        const neighbor = deletedRow.nextElementSibling || deletedRow.previousElementSibling;
+                        const shouldMoveFocus = deletedRow.contains(document.activeElement)
+                            || (hadFocus && document.activeElement === document.body);
+                        deletedRow.remove();
+                        status.textContent = list.children.length ? '' : 'No saved OpenCode sessions.';
+                        if (shouldMoveFocus) {
+                            const nextControl = neighbor?.querySelector('.opencode-session-open')
+                                || document.getElementById('opencode-session-create');
+                            nextControl?.focus({ preventScroll: true });
+                        }
+                    } catch (error) {
+                        if (row.isConnected && this.sessionDialog.open) status.textContent = error.message;
+                    } finally {
+                        remove.disabled = false;
+                    }
+                });
+                row.append(open, remove);
+                list.append(row);
+            }
+        } catch (error) {
+            status.textContent = error.message;
+        }
     }
 
     hide() {
         document.body.classList.remove('terminal-open');
         if (this.panel) this.panel.hidden = true;
+    }
+
+    async close() {
+        if (this.closeButton.disabled) return;
+        this.closeButton.disabled = true;
+        try {
+            if (await this.stop()) this.hide();
+        } finally {
+            this.closeButton.disabled = false;
+        }
     }
 
     async startIfNeeded(launchOptions = this.getLaunchOptions()) {
@@ -165,8 +273,9 @@ export default class TerminalPanel {
         }
     }
 
-    async startNewSession() {
+    async startNewSession(resumeId) {
         const restartOptions = this.getLaunchOptions();
+        if (resumeId) restartOptions.resumeId = resumeId;
         const saved = await this.saveSettings(restartOptions);
         if (!saved) return;
         if (this.state === 'running' || this.state === 'starting' || this.state === 'stopping') {
@@ -185,14 +294,17 @@ export default class TerminalPanel {
         }
         try {
             await window.electronAPI.invoke('opencode-terminal-stop');
+            return true;
         } catch (error) {
             this.setStatus('error', error?.message || 'Could not stop OpenCode.');
+            return false;
         }
     }
 
     handleStatus(status) {
         this.state = status.state || this.state;
         this.setStatus(this.state, status.message || '');
+        if (this.currentSessionButton) this.currentSessionButton.hidden = !['running', 'starting'].includes(this.state);
         this.setBrowserControlActive(['starting', 'running', 'stopping'].includes(this.state));
         if (!this.pendingRestartOptions && status.model) this.setModel(status.model);
         if (this.state === 'stopped' && this.restartAfterStop) {
@@ -206,8 +318,9 @@ export default class TerminalPanel {
     setEnabled(enabled) {
         this.enabled = !!enabled;
         if (!this.enabled) {
+            if (this.sessionDialog?.open) this.sessionDialog.close();
             this.hide();
-            this.setStatus('stopped', 'OpenCode terminal is disabled by this browser profile.');
+            this.setStatus('stopped', 'OpenCode terminal is disabled.');
         }
     }
 
@@ -222,7 +335,6 @@ export default class TerminalPanel {
         if (!this.statusNode) return;
         this.statusNode.dataset.state = state;
         this.statusNode.textContent = message || (state === 'running' ? 'Running' : 'Stopped');
-        if (this.stopButton) this.stopButton.disabled = state !== 'running' && state !== 'starting';
     }
 
     setModel(model) {

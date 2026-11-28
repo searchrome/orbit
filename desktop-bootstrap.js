@@ -4,15 +4,18 @@ const path = require('node:path');
 const os = require('node:os');
 
 module.exports = function bootstrapDesktop(app, environment = process.env) {
-  // Keep the profile used by the development browser when the bundle is named Orbit.
-  const profile = environment.ORBIT_USER_DATA_DIR || (app.isPackaged
-    ? path.join(app.getPath('appData'), 'browser')
+  app.orbitReleasePreview = app.isPackaged && fs.existsSync(path.join(__dirname, 'release-preview.json'));
+  const defaultDirectory = app.orbitReleasePreview ? 'Orbit Release Preview' : 'browser';
+  const root = environment.ORBIT_USER_DATA_DIR || (app.isPackaged
+    ? path.join(app.getPath('appData'), defaultDirectory)
     : app.getPath('userData'));
-  app.setPath('userData', profile);
+  fs.mkdirSync(root, {recursive: true, mode: 0o700});
+  app.setPath('userData', root);
+  app.setPath('sessionData', root);
   // Preserve the existing internal identity for stored credentials; macOS uses
   // the bundle's Orbit display name and icon for Finder and the Dock.
   app.setName('browser');
-  const settingsFile = path.join(profile, 'runtime.env');
+  const settingsFile = path.join(root, 'runtime.env');
   if (fs.existsSync(settingsFile)) {
     for (const raw of fs.readFileSync(settingsFile, 'utf8').split(/\r?\n/)) {
       const match = raw.trim().match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
@@ -20,6 +23,7 @@ module.exports = function bootstrapDesktop(app, environment = process.env) {
       environment[match[1]] = match[2].trim().replace(/^(["'])(.*)\1$/, '$2');
     }
   }
+  if (app.orbitReleasePreview) environment.OPENCODE_DB = path.join(root, 'opencode-preview.db');
   if (app.isPackaged) {
     const home = os.homedir();
     const nodeVersions = path.join(home, '.nvm', 'versions', 'node');
@@ -32,5 +36,5 @@ module.exports = function bootstrapDesktop(app, environment = process.env) {
       '/usr/bin', '/bin', '/usr/sbin', '/sbin'
     ])].join(path.delimiter);
   }
-  return profile;
+  return root;
 };

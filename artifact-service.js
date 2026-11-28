@@ -209,16 +209,28 @@ class ArtifactService {
     }
 
     get(id) { const artifact = this.artifacts.get(String(id || '')); if (!artifact) throw new Error('Artifact was not found in this session.'); return artifact; }
-    async open(id) {
-        if (!this.artifacts.has(id)) {
-            const artifact = this.dynamic.describe(this.dynamic.get(id));
-            const viewUrl = `http://127.0.0.1:${this.port}/artifact/${id}/${this.dynamic.token(id)}/view`;
-            const browser = await this.requestBrowserTool({ tool: 'open_tab', args: { url: viewUrl, title: artifact.name, activate: true }, timeoutMs: 30000 });
-            return { ok: !!browser?.ok, artifact, browser };
-        }
-        const artifact = this.get(id); const browser = await this.requestBrowserTool({ tool: 'open_tab', args: { url: this.url(artifact, 'view'), title: artifact.name, activate: true }, timeoutMs: 30000 }); return { ok: !!browser?.ok, artifact: this.describe(artifact), browser };
+    view(id) {
+        if (!isArtifactId(id)) throw new Error('Invalid artifact ID.');
+        const artifact = this.artifacts.get(id);
+        if (artifact) return this.describe(artifact);
+        const dynamic = this.dynamic.describe(this.dynamic.get(id));
+        return { ...dynamic, viewUrl: this.url({ id, publicToken: this.dynamic.token(id) }, 'view') };
     }
-    async download(id) { const artifact = this.get(id); const browser = await this.requestBrowserTool({ tool: 'open_tab', args: { url: this.url(artifact, 'download'), title: `Download ${artifact.name}`, activate: true }, timeoutMs: 30000 }); return { ok: !!browser?.ok, artifact: this.describe(artifact), browser }; }
+
+    async open(id, task = {}) {
+        const artifact = this.view(id);
+        const browser = await this.requestBrowserTool({ tool: 'open_tab', args: { url: artifact.viewUrl, title: artifact.name, activate: true, _taskId: task._taskId, _taskName: task._taskName }, timeoutMs: 30000 });
+        return { ok: !!browser?.ok, artifact, browser };
+    }
+    async download(id, task = {}) {
+        const artifact = this.get(id);
+        const browser = await this.requestBrowserTool({
+            tool: 'open_tab',
+            args: { url: this.url(artifact, 'download'), title: `Download ${artifact.name}`, activate: true, _taskId: task._taskId, _taskName: task._taskName },
+            timeoutMs: 30000
+        });
+        return { ok: !!browser?.ok, artifact: this.describe(artifact), browser };
+    }
     async remove(id) {
         if (!this.artifacts.has(id)) { this.dynamic.remove(id); return { ok: true }; }
         const artifact = this.get(id);
@@ -239,8 +251,8 @@ class ArtifactService {
         }
         case 'create_artifact': return this.create(payload.args || {});
         case 'list_artifacts': return { ok: true, artifacts: [...this.artifacts.values()].map((artifact) => this.describe(artifact)).concat(this.dynamic.list()), storage: this.storage() };
-        case 'open_artifact': return this.open(payload.args?.id);
-        case 'download_artifact': return this.download(payload.args?.id);
+        case 'open_artifact': return this.open(payload.args?.id, payload.args);
+        case 'download_artifact': return this.download(payload.args?.id, payload.args);
         default: return { ok: false, error: { code: 'unknown_artifact_tool', message: 'Unknown artifact tool.' } };
         }
     }

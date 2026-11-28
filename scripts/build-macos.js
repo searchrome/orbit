@@ -7,6 +7,8 @@ const { packager } = require('@electron/packager');
 async function build() {
   if (process.platform !== 'darwin') throw new Error('Build the macOS app on a Mac.');
   const root = path.resolve(__dirname, '..');
+  const preview = process.env.ORBIT_RELEASE_PREVIEW === '1';
+  const name = preview ? 'Orbit Preview' : 'Orbit';
   const scratch = path.join(root, '.tmp', 'mac-build');
   const iconset = path.join(scratch, 'orbit.iconset');
   fs.mkdirSync(iconset, { recursive: true });
@@ -34,18 +36,25 @@ async function build() {
     execFileSync('/usr/bin/ditto', ['-c', '-k', '--norsrc', '--noextattr', runtime, zip]);
   }
   console.log('Building Orbit.app…');
+  let signingIdentity = process.env.ORBIT_CODESIGN_IDENTITY;
+  if (!signingIdentity) {
+    // Ad-hoc requirements change with every build, invalidating macOS privacy
+    // grants. Prefer a stable local Apple signing identity when available.
+    const identities = execFileSync('/usr/bin/security', ['find-identity', '-v', '-p', 'codesigning'], {encoding: 'utf8'});
+    signingIdentity = identities.match(/\b([A-F0-9]{40}) "Apple Development:/)?.[1] || '-';
+  }
   const outputs = await packager({
-    dir: root, name: 'Orbit', platform: 'darwin', arch: process.arch,
-    appBundleId: 'com.orbit.browser', appCategoryType: 'public.app-category.productivity',
+    dir: root, name, platform: 'darwin', arch: process.arch,
+    appBundleId: preview ? 'com.orbit.browser.release-preview' : 'com.orbit.browser', appCategoryType: 'public.app-category.productivity',
     icon, electronVersion: version, electronZipDir: runtimeZipDirectory,
     out: process.env.ORBIT_BUILD_OUT || path.join(root, 'dist'), overwrite: true, asar: false, prune: true,
     ignore: [/^\/(?:\.git|\.tmp|\.playwright-cli|\.claude|\.codex|\.agents|\.aws|output|coverage|docs|dist|__tests__|__mocks__|linkedin)(?:\/|$)/,
       /^\/\.env(?:\..*)?$/, /^\/(?:ACTIVE_TASK|CLAUDE|udpae)\.md$/]
   });
   for (const output of outputs) {
-    const appPath = path.join(output, 'Orbit.app');
-    // Ad-hoc signing supports running this local build; distribution signing is separate.
-    execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', appPath], { stdio: 'inherit' });
+    const appPath = path.join(output, `${name}.app`);
+    if (preview) fs.writeFileSync(path.join(appPath, 'Contents', 'Resources', 'app', 'release-preview.json'), '{}\n');
+    execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', signingIdentity, '--timestamp=none', appPath], { stdio: 'inherit' });
     execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', appPath], { stdio: 'inherit' });
     console.log(`Built: ${appPath}`);
   }

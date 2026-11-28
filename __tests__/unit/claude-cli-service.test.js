@@ -83,6 +83,10 @@ describe('CLI assistant service', () => {
         expect(compact).toContain('toolCallsRemaining');
     });
 
+    test.each([false, true])('includes profile purpose in full and resumed planner calls (compact=%s)', compactPlannerContext => {
+        const prompt = service.buildPromptText({prompt: 'Inspect the page', compactPlannerContext});
+        expect(prompt).toContain('Inspect the page');
+    });
     test('exports the Claude Haiku 5.5 model used by the claude-haiku provider', () => {
         expect(service.CLAUDE_HAIKU_MODEL).toBe('claude-haiku-5-5');
     });

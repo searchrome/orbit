@@ -11,9 +11,10 @@ function loadDispatcher(state) {
         .concat('\nmodule.exports = BrowserToolDispatcher;');
 
     class MockBrowserTools {
-        constructor() {
+        constructor(tabManager) {
             state.browserTools = this;
             state.tabs ||= new Map();
+            this.tabManager = { getTabGroups: () => [...state.tabs.values()].map(tab => tab.group).filter(Boolean), ...tabManager };
             this.getTab = jest.fn(id => state.tabs.get(id));
             this.openTab = jest.fn(options => {
                 const id = `opened-${state.tabs.size}`;
@@ -78,13 +79,16 @@ describe('BrowserToolDispatcher selector limits', () => {
         const state = {};
         const Dispatcher = loadDispatcher(state);
         const dispatcher = new Dispatcher({});
-        state.tabs.set('original', {id: 'original', url: 'https://user.example', role: 'browser', assistantOwned: true});
-        const open = async url => (await dispatcher.execute('open_tab', {url, _taskId: 'task-a'})).data.id;
+        state.tabs.set('original', {id: 'original', url: 'https://user.example', role: 'browser', assistantOwned: true, group: 'Market research'});
+        const open = async url => (await dispatcher.execute('open_tab', {url, _taskId: 'task-a', _taskName: 'Market research'})).data.id;
         const temporary = await open('https://temporary.example');
         const source = await open('https://live.example');
         const result = await open('http://127.0.0.1:1234/artifact/result/token/view');
         const retained = await open('https://keep.example');
-        const other = (await dispatcher.execute('open_tab', {url: 'https://other.example', _taskId: 'task-b'})).data.id;
+        const other = (await dispatcher.execute('open_tab', {url: 'https://other.example', _taskId: 'task-b', _taskName: 'Market research'})).data.id;
+        expect(state.tabs.get(temporary).group).toBe('Market research (2)');
+        expect(state.tabs.get(result).group).toBe('Market research (2)');
+        expect(state.tabs.get(other).group).toBe('Market research (3)');
         const cleanup = await dispatcher.execute('cleanup_task_tabs', {taskId: 'task-a', keepTabIds: [retained], protectedUrls: ['https://live.example']});
         expect(cleanup.ok).toBe(true);
         expect(cleanup.data.closedTabIds).toEqual([temporary]);

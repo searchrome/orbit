@@ -72,14 +72,18 @@ async function callArtifact(tool, args) {
 
 function browserTool(name, description, inputSchema) {
     server.registerTool(name, { description, inputSchema }, async (args) => {
-        const result = name === 'open_tab' ? await taskLifecycle.open(args) : await callBrowser(name, args);
+        const result = name === 'open_tab' ? await taskLifecycle.open(args)
+            : name === 'open_transformed_view' ? await taskLifecycle.withTask(args, tagged => callBrowser(name, tagged))
+            : await callBrowser(name, args);
         return textResult(result, result?.ok === false);
     });
 }
 
 function artifactTool(name, description, inputSchema) {
     server.registerTool(name, { description, inputSchema }, async (args) => {
-        const result = await callArtifact(name, args);
+        const result = ['open_artifact', 'download_artifact'].includes(name)
+            ? await taskLifecycle.withTask(args, tagged => callArtifact(name, tagged))
+            : await callArtifact(name, args);
         return textResult(result, result?.ok === false);
     });
 }
@@ -104,10 +108,10 @@ const server = new McpServer({ name: 'simple-electron-browser', version: '1.0.0'
 const taskLifecycle = new BrowserTaskLifecycle(callBrowser);
 
 server.registerTool('begin_task', {
-    description: 'Begin a new user task before opening research tabs. Task tabs are tracked automatically; existing user tabs are never adopted.',
-    inputSchema: {}
-}, async () => {
-    const result = await taskLifecycle.begin();
+    description: 'Begin a new user task before opening research tabs. Choose a short, descriptive name for the collapsible section that will contain research and results. Existing user tabs are never adopted.',
+    inputSchema: {name: z.string().trim().min(1).max(60).optional()}
+}, async args => {
+    const result = await taskLifecycle.begin(args);
     return textResult(result, result.ok === false);
 });
 server.registerTool('complete_task', {

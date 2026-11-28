@@ -350,7 +350,7 @@ class BrowserTools {
         return this._describeTab(tab);
     }
 
-    openTab({ url = 'about:blank', activate = false, title = 'New Tab', assistantOwned = true, role = 'browser', hidden = false, partition = null, trackHistory = true } = {}) {
+    openTab({ url = 'about:blank', activate = false, title = 'New Tab', assistantOwned = true, role = 'browser', hidden = false, partition = null, trackHistory = true, group = '' } = {}) {
         const safeUrl = normalizeBrowserToolUrl(url);
         if (!safeUrl) return {ok: false, error: 'Browser tools allow only HTTP, HTTPS, or about:blank URLs.'};
         url = safeUrl;
@@ -365,7 +365,8 @@ class BrowserTools {
             role,
             hidden,
             partition,
-            trackHistory
+            trackHistory,
+            group
         });
 
         const tab = this.getTab(tabId);
@@ -1196,6 +1197,14 @@ class BrowserTools {
                 return { value: fromOffset.slice(0, maxTextChars), truncated: true };
             };
             const fitsOutput = (item, available) => JSON.stringify(item).length <= available;
+            const sensitiveInput = element => element.tagName === 'INPUT' && (element.type === 'password' || /password|one-time-code/i.test(element.autocomplete || ''));
+            const safeHtml = element => {
+                const clone = element.cloneNode(true);
+                for (const input of [clone, ...clone.querySelectorAll('input')]) {
+                    if (sensitiveInput(input)) input.removeAttribute('value');
+                }
+                return clone.outerHTML;
+            };
 
             for (let index = offset; index < totalMatches && items.length < maxResults; index += 1) {
                 const element = elements[index];
@@ -1208,10 +1217,10 @@ class BrowserTools {
                         itemTruncated = itemTruncated || bounded.truncated;
                         textTruncated = textTruncated || bounded.truncated;
                     }
-                    else if (field === 'html') item.html = element.outerHTML;
+                    else if (field === 'html') item.html = safeHtml(element);
                     else if (field === 'href') item.href = element.href || element.getAttribute('href') || null;
                     else if (field === 'src') item.src = element.src || element.getAttribute('src') || null;
-                    else if (field === 'value') item.value = element.value ?? null;
+                    else if (field === 'value') item.value = sensitiveInput(element) ? null : (element.value ?? null);
                     else if (field === 'tagName') item.tagName = element.tagName;
                     else if (field === 'id') item.id = element.id || null;
                     else if (field === 'className') item.className = element.className || null;

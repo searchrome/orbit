@@ -298,6 +298,20 @@ class TabManager {
         this.setTabGroupCollapsed(group, !this.collapsedGroups.has(group));
     }
 
+    collapseAllGroups() {
+        this.setTabSearchQuery('');
+        const search = document.getElementById('tab-search-input');
+        if (search) search.value = '';
+        const groups = this.getTabGroups();
+        for (const group of groups) this.collapsedGroups.add(group);
+        for (const tab of this.tabs) {
+            if (!tab.hidden && this.collapsedGroups.has(tab.group)) this.suspendTab(tab.id);
+        }
+        this._selectOutsideCollapsedGroups();
+        this._emitSessionChange();
+        window.dispatchEvent(createWindowCustomEvent('tab-groups-changed'));
+    }
+
     setTabGroupCollapsed(group, collapsed) {
         const members = this.tabs.filter(tab => !tab.hidden && tab.group === group);
         if (!members.length) return;
@@ -376,12 +390,17 @@ class TabManager {
         const target = tab.crashed ? this._getCrashedTabPageUrl()
             : (tab.deferredUrl || tab.loadUrl || this._resolveTabRequest(tab.url).loadUrl);
         if (!tab.webview) {
-            tab.webview = this._createTabWebview(tab.id, tab.partition, target);
+            tab.webview = this._createTabWebview(tab.id, tab.partition, tab.artifactId && !tab.crashed ? tab.url : target);
             this.setupWebviewEvents(tab);
             this._setupTabNetworkReady(tab);
         }
         tab.suspended = false;
         tab.element?.classList?.remove('tab--suspended');
+        if (tab.artifactId && !tab.crashed && (tab.deferredUrl || !tab.webview.getAttribute('src'))) {
+            tab.deferredUrl = null;
+            this._loadArtifactTab(tab);
+            return tab.webview;
+        }
         if (tab.deferredUrl || !tab.webview.getAttribute('src')) {
             tab.webview.setAttribute('src', target);
             tab.loadUrl = target;
@@ -496,6 +515,12 @@ class TabManager {
     _resolveTabRequest(urlOrEvent) {
         const url = typeof urlOrEvent === 'string' ? urlOrEvent : 'about:blank';
 
+        const artifactId = this.getArtifactId(url);
+        if (artifactId) {
+            const reference = `browser://artifact/${artifactId}`;
+            return { displayUrl: reference, loadUrl: reference, title: 'Artifact', role: 'artifact', internal: false, artifactId };
+        }
+
         const transformedViewMatch = url.match(/^browser:\/\/view\/([0-9a-f-]{36})$/i);
         if (transformedViewMatch) {
             const viewId = transformedViewMatch[1].toLowerCase();
@@ -557,12 +582,47 @@ class TabManager {
     }
 
     _isArtifactUrl(url) {
+        if (this.getArtifactId(url)) return true;
         try {
             const parsed = new URL(url);
             return parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1'
                 && /^\/artifact\/[0-9a-f-]+\/[A-Za-z0-9_-]+\/(view|download)$/.test(parsed.pathname);
         } catch {
             return false;
+        }
+    }
+
+    getArtifactId(url) {
+        const reference = /^browser:\/\/artifact\/([0-9a-f-]{36})$/i.exec(url);
+        const legacy = /^http:\/\/127\.0\.0\.1:\d{1,5}\/artifact\/([0-9a-f-]{36})\/[A-Za-z0-9_-]{32}\/view$/i.exec(url);
+        const id = (reference || legacy)?.[1];
+        return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id || '') ? id.toLowerCase() : null;
+    }
+
+    async _loadArtifactTab(tab) {
+        const view = tab.webview;
+        if (tab.resolvingArtifact === view) return;
+        const artifactId = tab.artifactId;
+        tab.resolvingArtifact = view;
+        tab.artifactError = null;
+        tab.loadState = 'loading';
+        try {
+            const { url, name } = await window.electronAPI.invoke('opencode-artifact-view', artifactId);
+            if (tab.webview !== view || tab.suspended || this.getTabById(tab.id) !== tab || tab.artifactId !== artifactId) return;
+            tab.loadUrl = url;
+            this.updateTabTitle(tab.id, name);
+            if (view.isConnected && view.getAttribute('src') === url) view.reload();
+            else {
+                view.setAttribute('src', url);
+                if (!view.isConnected) this.contentContainer.appendChild(view);
+            }
+        } catch {
+            if (tab.webview !== view || this.getTabById(tab.id) !== tab) return;
+            tab.artifactError = 'This artifact is unavailable. Check the artifact library, then reload this tab.';
+            tab.loadState = 'failed';
+            if (this.activeTabId === tab.id) this._syncOverlayForActiveTab();
+        } finally {
+            if (tab.resolvingArtifact === view) tab.resolvingArtifact = null;
         }
     }
 
@@ -643,7 +703,7 @@ class TabManager {
                 .filter((tab) => !tab.hidden && !tab.internal && (tab.trackHistory !== false || tab.role === 'transformed'))
                 .map((tab) => ({
                     id: tab.id,
-                    url: tab.role === 'transformed' ? tab.url : (tab.recoveryUrl || tab.loadUrl || tab.url),
+                    url: tab.role === 'transformed' || tab.artifactId ? tab.url : (tab.recoveryUrl || tab.loadUrl || tab.url),
                     title: tab.title || 'Untitled',
                     loadState: tab.loadState || 'idle',
                     crashed: tab.crashed === true,
@@ -692,6 +752,11 @@ class TabManager {
             this._showCrashedTabOverlay(activeTab);
         } else {
             this._clearErrorOverlay();
+            const overlay = document.getElementById('error-message-overlay');
+            if (overlay && activeTab?.artifactError) {
+                overlay.textContent = activeTab.artifactError;
+                overlay.classList.add('visible');
+            }
         }
     }
 
@@ -714,6 +779,18 @@ class TabManager {
     recoverTab(tabId) {
         const tab = this.getTabById(tabId);
         if (!tab || !tab.crashed || !tab.recoveryUrl) return false;
+
+        if (tab.artifactId) {
+            tab.webview?.remove();
+            tab.webview = null;
+            tab.crashed = false;
+            tab.crashPage = false;
+            tab.recoveryUrl = null;
+            tab.recoveryMessage = null;
+            tab.element?.classList?.remove('tab--crashed');
+            this.switchToTab(tabId);
+            return true;
+        }
 
         const targetUrl = tab.recoveryUrl;
         this._resumeTab(tab);
@@ -741,6 +818,10 @@ class TabManager {
     reloadTab(tabId = this.activeTabId) {
         const tab = this.getTabById(tabId);
         if (!tab) return false;
+        if (tab.artifactId && !tab.crashed && !tab.suspended) {
+            this._loadArtifactTab(tab);
+            return true;
+        }
         if (tab.suspended || tab.deferredUrl) {
             this._resumeTab(tab);
             if (this.activeTabId === tab.id) tab.webview.style.display = 'flex';
@@ -772,6 +853,7 @@ class TabManager {
             hidden = false,
             partition = null,
             trackHistory = true,
+            group = '',
             recoveryPaused = false,
             recoveryMessage = null
         } = options;
@@ -789,7 +871,7 @@ class TabManager {
         const loadUrl = resolved.loadUrl;
         const initialLoadUrl = recoveryPaused ? this._getCrashedTabPageUrl() : loadUrl;
         const shouldDeferLoad = deferLoad && !recoveryPaused;
-        const tabRole = resolved.role || role;
+        const tabRole = resolved.role === 'regular' ? role : resolved.role;
         const tabTitle = title && title !== 'New Tab' ? title : (resolved.title || title);
         const shouldTrackHistory = trackHistory !== false && tabRole !== 'transformed';
         const tabId = `tab-${this.tabCounter++}`;
@@ -833,7 +915,7 @@ class TabManager {
         }
         
         const webview = this._createTabWebview(tabId, partition, initialLoadUrl);
-        if (!shouldDeferLoad) webview.setAttribute('src', initialLoadUrl);
+        if (!shouldDeferLoad && (!resolved.artifactId || recoveryPaused)) webview.setAttribute('src', initialLoadUrl);
 
         // Create tab object
         const tab = {
@@ -853,6 +935,7 @@ class TabManager {
             partition: partition || null,
             trackHistory: shouldTrackHistory,
             viewId: resolved.viewId || null,
+            artifactId: resolved.artifactId || null,
             loadState: recoveryPaused || shouldDeferLoad
                 ? (recoveryPaused ? 'crashed' : 'idle')
                 : (initialLoadUrl === 'about:blank' ? 'idle' : 'loading'),
@@ -869,7 +952,11 @@ class TabManager {
         this.setupWebviewEvents(tab);
         this._setupTabNetworkReady(tab);
         // Deferred entries have no attached guest, so they consume no page renderer.
-        if (!shouldDeferLoad) this.contentContainer.appendChild(webview);
+        if (!shouldDeferLoad) {
+            if (tab.artifactId && !tab.crashed) this._loadArtifactTab(tab);
+            else this.contentContainer.appendChild(webview);
+        }
+        if (group && !hidden) this.setTabGroup(tabId, group);
         
         // Switch to the new tab if activate is true
         if (activate && !hidden) {
@@ -1070,7 +1157,9 @@ class TabManager {
             tab.recoveryMessage = null;
             tab.element?.classList?.remove('tab--crashed');
             if (!tab.internal && tab.role !== 'transformed') {
-                tab.url = e.url;
+                tab.artifactId = this.getArtifactId(e.url);
+                tab.url = tab.artifactId ? `browser://artifact/${tab.artifactId}` : e.url;
+                if (tab.role === 'artifact' && !tab.artifactId) tab.role = 'regular';
             }
             
             // Update URL input if this is the active tab
@@ -1080,7 +1169,7 @@ class TabManager {
                     if (e.url === 'about:blank') {
                         urlInput.value = ''; // Clear the URL input for blank pages
                     } else {
-                        urlInput.value = e.url;
+                        urlInput.value = tab.url;
                     }
                 }
                 
@@ -1233,7 +1322,7 @@ class TabManager {
             try {
                 const target = new URL(url);
                 if (!['http:', 'https:'].includes(target.protocol)) return;
-                this.createTab(target.href);
+                this.createTab(target.href, tab.assistantOwned && tab.group ? { group: tab.group } : {});
             } catch { /* Reject malformed or unsafe guest link messages. */ }
             return;
         }

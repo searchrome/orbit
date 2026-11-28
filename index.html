@@ -21,6 +21,7 @@
         <img src="icons/orbit.svg" width="26" height="26" alt="">
         <span class="workspace-brand">Orbit</span>
         <div id="tab-bar" aria-label="Browser tabs">
+            <button id="collapse-all-groups" class="toolbar-btn" type="button" title="Collapse all groups and page sections">Collapse all</button>
             <button id="new-tab-btn" type="button" aria-label="New tab" title="New tab">+</button>
         </div>
         <div id="tab-search" class="tab-search" hidden>
@@ -59,9 +60,9 @@
         <button id="toggle-js-btn" class="toolbar-btn toolbar-btn--toggle" type="button" aria-pressed="false" title="JavaScript across browser tabs">
             <span class="toolbar-btn__icon" aria-hidden="true">{ }</span><span class="toolbar-btn__label">JS</span><span class="toolbar-btn__state">On</span>
         </button>
-        <button id="terminal-btn" class="toolbar-btn toolbar-btn--primary" aria-label="Open OpenCode terminal">
+        <button id="terminal-btn" class="toolbar-btn toolbar-btn--primary" aria-label="OpenAgent">
             <span class="toolbar-btn__icon" aria-hidden="true">⌘</span>
-            <span class="toolbar-btn__label">Terminal</span>
+            <span class="toolbar-btn__label">OpenAgent</span>
         </button>
         <button id="artifacts-btn" class="toolbar-btn toolbar-btn--artifact" aria-label="Open created artifacts">
             <span class="toolbar-btn__icon" aria-hidden="true">▧</span>
@@ -103,6 +104,14 @@
                     <span class="toolbar-btn__state">Off</span>
                 </button>
                 <div class="toolbar-more__separator" role="separator"></div>
+                <button id="passwords-btn" class="toolbar-btn toolbar-btn--menu" type="button">
+                    <span class="toolbar-btn__icon" aria-hidden="true">⚿</span>
+                    <span class="toolbar-btn__label">Passwords</span>
+                </button>
+                <button id="show-downloads-btn" class="toolbar-btn toolbar-btn--menu" type="button" disabled>
+                    <span class="toolbar-btn__icon" aria-hidden="true">↓</span>
+                    <span class="toolbar-btn__label">Downloads</span>
+                </button>
                 <button id="settings-btn" class="toolbar-btn toolbar-btn--menu" type="button">
                     <span class="toolbar-btn__icon" aria-hidden="true">⚙</span>
                     <span class="toolbar-btn__label">Settings</span>
@@ -114,13 +123,62 @@
         <div id="network-activity-fill"></div> <!-- Inner div for fill visualization -->
     </div>
     <div id="content">
+        <div id="page-find" class="page-find" role="search" aria-label="Find in page" hidden>
+            <input id="page-find-input" type="search" placeholder="Find in page" aria-label="Find in page" autocomplete="off" spellcheck="false">
+            <span id="page-find-count" role="status"></span>
+            <button id="page-find-previous" type="button" aria-label="Previous match" title="Previous match (Shift+Enter)">↑</button>
+            <button id="page-find-next" type="button" aria-label="Next match" title="Next match (Enter)">↓</button>
+            <button id="page-find-close" type="button" aria-label="Close find in page" title="Close (Esc)">×</button>
+        </div>
         <!-- Webview elements will be dynamically added here by the TabManager -->
         <div id="error-message-overlay" class="error-overlay"></div> <!-- Added error overlay -->
     </div>
+    <aside id="password-login-bar" class="password-login-bar" aria-label="Website password controls" hidden>
+        <div class="password-login-info">
+            <strong id="password-login-title">Save this password?</strong>
+            <span id="password-login-website"></span>
+            <span id="password-login-username"></span>
+            <span class="password-login-mask" aria-label="Password hidden">••••••••</span>
+        </div>
+        <select id="password-login-account" aria-label="Choose a saved account" hidden></select>
+        <div class="password-login-actions">
+            <button id="password-login-save" class="toolbar-btn toolbar-btn--primary" type="button">Save</button>
+            <button id="password-login-fill" class="toolbar-btn toolbar-btn--primary" type="button" hidden>Fill login</button>
+            <button id="password-login-dismiss" class="toolbar-btn" type="button">Not now</button>
+        </div>
+        <span id="password-login-status" role="status" aria-live="polite"></span>
+    </aside>
+    <dialog id="password-vault-dialog" class="workspace-dialog password-vault-dialog" aria-labelledby="password-vault-heading">
+        <header><h2 id="password-vault-heading">Passwords</h2><button id="password-vault-close" class="toolbar-btn" type="button" aria-label="Close passwords">×</button></header>
+        <p id="password-vault-description">Encrypted local storage.</p>
+        <div class="vault-list-toolbar">
+            <input id="password-vault-search" type="search" aria-label="Search saved logins" placeholder="Search websites or usernames" autocomplete="off">
+            <button id="password-vault-add" class="toolbar-btn" type="button">Add login</button>
+        </div>
+        <div id="password-vault-list" class="password-vault-list"></div>
+        <form id="password-vault-form" hidden autocomplete="off">
+            <h3 id="password-vault-editor-heading">Add login</h3>
+            <label for="password-vault-website">Website</label>
+            <input id="password-vault-website" type="text" maxlength="2048" required placeholder="https://example.com" autocomplete="off" spellcheck="false">
+            <label for="password-vault-username">Username or email</label>
+            <input id="password-vault-username" type="text" maxlength="512" autocomplete="off" spellcheck="false">
+            <label for="password-vault-password">Password</label>
+            <input id="password-vault-password" type="password" maxlength="4096" required autocomplete="new-password" spellcheck="false">
+            <div class="workspace-dialog-actions">
+                <button id="password-vault-save" class="toolbar-btn toolbar-btn--primary" type="submit">Save login</button>
+                <button id="password-vault-cancel" class="toolbar-btn" type="button">Cancel</button>
+            </div>
+        </form>
+        <p id="password-vault-status" role="status" aria-live="polite"></p>
+        <small>Saved on this Mac. Copied passwords clear from the clipboard after 30 seconds if you haven’t copied something else.</small>
+    </dialog>
     <section id="download-status-bar" class="download-status" aria-label="Downloads" aria-live="polite" hidden>
         <div class="download-status__header">
             <span class="download-status__title">Downloads</span>
-            <button id="clear-downloads-btn" class="download-status__clear" type="button" aria-label="Clear finished downloads">Clear</button>
+            <div class="download-status__actions">
+                <button id="clear-downloads-btn" class="download-status__clear" type="button" aria-label="Clear finished downloads">Clear</button>
+                <button id="dismiss-downloads-btn" class="download-status__clear" type="button" aria-label="Hide download panel">×</button>
+            </div>
         </div>
         <div id="download-status-list" class="download-status__list"></div>
     </section>
@@ -219,8 +277,9 @@
                     <p>Used the next time OpenCode starts. The terminal header shows this selected model but does not edit it.</p>
                 </div>
                 <label for="settings-model-input">OpenCode model</label>
-                <input id="settings-model-input" list="settings-model-options" value="opencode-go/glm-5.3-flash" spellcheck="false" autocomplete="off">
+                <input id="settings-model-input" list="settings-model-options" value="opencode-go/gpt-6-luna" spellcheck="false" autocomplete="off">
                 <datalist id="settings-model-options">
+                    <option value="opencode-go/gpt-6-luna"></option>
                     <option value="opencode-go/glm-5.3-flash"></option>
                     <option value="entrim/zai-org/GLM-5.3-Flash"></option>
                     <option value="entrim/Qwen/Qwen3.8-27B"></option>
@@ -243,6 +302,18 @@
             </div>
         </form>
     </aside>
+    <dialog id="opencode-sessions-dialog" class="workspace-dialog" aria-labelledby="opencode-sessions-heading">
+        <header>
+            <h2 id="opencode-sessions-heading">OpenAgent sessions</h2>
+            <button id="opencode-sessions-close" class="toolbar-btn" type="button" aria-label="Close OpenAgent sessions">×</button>
+        </header>
+        <div class="workspace-dialog-actions">
+            <button id="opencode-session-create" class="toolbar-btn toolbar-btn--primary" type="button">New session</button>
+            <button id="opencode-session-current" class="toolbar-btn" type="button" hidden>Return to current session</button>
+        </div>
+        <p id="opencode-sessions-status" role="status"></p>
+        <ul id="opencode-sessions-list" class="opencode-sessions-list"></ul>
+    </dialog>
     <section id="terminal-panel" aria-label="OpenCode terminal" hidden>
         <div id="terminal-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize terminal"></div>
         <div class="terminal-toolbar">
@@ -250,17 +321,17 @@
                 <span class="terminal-brand__icon" aria-hidden="true">⌘</span>
                 <span class="terminal-title">OpenCode</span>
             </div>
-            <span id="terminal-model-display" class="terminal-model-display" title="Change the model in Settings">opencode-go/glm-5.3-flash</span>
+            <span id="terminal-model-display" class="terminal-model-display" title="Change the model in Settings">opencode-go/gpt-6-luna</span>
             <span id="terminal-status" data-state="stopped" role="status">Stopped</span>
             <div class="terminal-toolbar__actions">
                 <div class="terminal-dock-controls" role="group" aria-label="OpenCode terminal position">
                     <button id="terminal-dock-bottom-btn" type="button" aria-pressed="true" aria-label="Dock terminal at bottom" title="Dock at bottom">↧</button>
                     <button id="terminal-dock-left-btn" type="button" aria-pressed="false" aria-label="Dock terminal on left" title="Dock on left">↤</button>
                 </div>
-                <button id="terminal-new-session-btn" class="terminal-toolbar__icon-button terminal-toolbar__icon-button--primary" type="button" aria-label="Start a new OpenCode session" title="New session">↻</button>
+                <button id="terminal-new-session-btn" class="terminal-toolbar__icon-button terminal-toolbar__icon-button--primary" type="button" aria-label="Manage OpenCode sessions" title="Sessions">☰</button>
                 <button id="terminal-files-btn" class="terminal-toolbar__icon-button" type="button" aria-label="Upload task files for this OpenCode session" title="Session files">⌁</button>
-                <button id="terminal-stop-btn" class="terminal-toolbar__icon-button" type="button" disabled aria-label="Stop OpenCode" title="Stop">■</button>
-                <button id="terminal-close-btn" class="terminal-toolbar__icon-button" type="button" aria-label="Hide terminal" title="Hide terminal">×</button>
+                <button id="terminal-hide-btn" class="terminal-toolbar__icon-button" type="button" aria-label="Hide OpenAgent and keep it running" title="Hide · Keep running">−</button>
+                <button id="terminal-close-btn" class="terminal-toolbar__icon-button" type="button" aria-label="Close OpenAgent and stop the session" title="Close · Stop session">×</button>
             </div>
         </div>
         <div id="opencode-terminal" tabindex="0"></div>

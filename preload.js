@@ -64,10 +64,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
         'browser-tool-request',
         'browser-tool-cancel',
         'guest-open-link',
+        'find-in-page',
         'tab-renderer-gone',
         'cast-progress',         // From main with cast preparation progress
         'updates-status',
-        'download-status'
+        'download-status',
+        'password-vault-hide',
+        'password-login-offer',
+        'password-login-options'
     ];
     if (validChannels.includes(channel)) {
       console.log(`[Preload] Registering IPC listener for valid channel: ${channel}`);
@@ -87,13 +91,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   // Send message from renderer to main and expect a result back (two-way)
   invoke: (channel, data) => {
-    const hostOnlyChannels = new Set(['updates-get-state', 'updates-dismiss', 'updates-open-download', 'workspace-list', 'workspace-autosave', 'workspace-switch', 'workspace-rename', 'workspace-delete', 'workspace-open-window', 'assistant-next-action', 'bookmark-enrich', 'bookmark-search', 'transformed-view-list', 'transformed-view-get', 'transformed-view-create', 'transformed-view-update', 'transformed-view-record-success', 'opencode-terminal-get-settings', 'opencode-terminal-save-settings', 'opencode-terminal-start', 'opencode-terminal-stop', 'opencode-session-files-list', 'opencode-session-files-upload', 'opencode-artifacts-list', 'opencode-artifacts-open', 'opencode-artifacts-download', 'opencode-artifacts-delete', 'get-startup-session', 'cast-discover-devices', 'cast-extract-video', 'cast-relay-video', 'cast-video', 'cast-stop', 'cast-play', 'cast-pause', 'cast-seek', 'cast-status', 'cast-get-settings', 'cast-save-settings', 'cast-subtitle-search', 'cast-subtitle-download']);
+    const passwordChannels = ['password-login-save', 'password-login-dismiss', 'password-vault-list', 'password-vault-save', 'password-vault-reveal', 'password-vault-copy', 'password-vault-fill', 'password-vault-delete'];
+    if (passwordChannels.includes(channel)) {
+      if (!isHostBrowserRenderer) return Promise.reject(new Error('Passwords are restricted to the host browser window.'));
+      return ipcRenderer.invoke(channel, data);
+    }
+    const hostOnlyChannels = new Set(['updates-get-state', 'updates-dismiss', 'updates-open-download', 'workspace-list', 'workspace-autosave', 'workspace-switch', 'workspace-rename', 'workspace-delete', 'workspace-open-window', 'assistant-next-action', 'bookmark-enrich', 'bookmark-search', 'transformed-view-list', 'transformed-view-get', 'transformed-view-create', 'transformed-view-update', 'transformed-view-record-success', 'opencode-terminal-get-settings', 'opencode-terminal-save-settings', 'opencode-terminal-start', 'opencode-terminal-stop', 'opencode-saved-sessions-list', 'opencode-saved-session-delete', 'opencode-session-files-list', 'opencode-session-files-upload', 'opencode-artifacts-list', 'opencode-artifacts-open', 'opencode-artifact-view', 'opencode-artifacts-download', 'opencode-artifacts-delete', 'get-startup-session', 'cast-discover-devices', 'cast-extract-video', 'cast-relay-video', 'cast-video', 'cast-stop', 'cast-play', 'cast-pause', 'cast-seek', 'cast-status', 'cast-get-settings', 'cast-save-settings', 'cast-subtitle-search', 'cast-subtitle-download']);
     if (hostOnlyChannels.has(channel) && !isHostBrowserRenderer) {
       console.error(`[Preload] Attempted to invoke ${channel} from a non-host renderer.`);
       return Promise.reject(new Error(`${channel} is restricted to the host browser window.`));
     }
     // Whitelist channels for invoke
-    let validChannels = ['updates-get-state', 'updates-dismiss', 'updates-open-download', 'workspace-list', 'workspace-autosave', 'workspace-switch', 'workspace-rename', 'workspace-delete', 'workspace-open-window', 'get-initial-status', 'get-youtube-transcript', 'summarize-text', 'load-history', 'assistant-next-action', 'bookmark-enrich', 'bookmark-search', 'transformed-view-list', 'transformed-view-get', 'transformed-view-create', 'transformed-view-update', 'transformed-view-record-success', 'opencode-terminal-get-settings', 'opencode-terminal-save-settings', 'opencode-terminal-start', 'opencode-terminal-stop', 'opencode-session-files-list', 'opencode-session-files-upload', 'opencode-artifacts-list', 'opencode-artifacts-open', 'opencode-artifacts-download', 'opencode-artifacts-delete', 'get-startup-session', 'cast-discover-devices', 'cast-extract-video', 'cast-relay-video', 'cast-video', 'cast-stop', 'cast-play', 'cast-pause', 'cast-seek', 'cast-status', 'cast-get-settings', 'cast-save-settings', 'cast-subtitle-search', 'cast-subtitle-download']; // Added browser-owned transformed views, bookmark intelligence, terminal controls, and DLNA cast
+    let validChannels = ['updates-get-state', 'updates-dismiss', 'updates-open-download', 'workspace-list', 'workspace-autosave', 'workspace-switch', 'workspace-rename', 'workspace-delete', 'workspace-open-window', 'get-initial-status', 'get-youtube-transcript', 'summarize-text', 'load-history', 'assistant-next-action', 'bookmark-enrich', 'bookmark-search', 'transformed-view-list', 'transformed-view-get', 'transformed-view-create', 'transformed-view-update', 'transformed-view-record-success', 'opencode-terminal-get-settings', 'opencode-terminal-save-settings', 'opencode-terminal-start', 'opencode-terminal-stop', 'opencode-saved-sessions-list', 'opencode-saved-session-delete', 'opencode-session-files-list', 'opencode-session-files-upload', 'opencode-artifacts-list', 'opencode-artifacts-open', 'opencode-artifact-view', 'opencode-artifacts-download', 'opencode-artifacts-delete', 'get-startup-session', 'cast-discover-devices', 'cast-extract-video', 'cast-relay-video', 'cast-video', 'cast-stop', 'cast-play', 'cast-pause', 'cast-seek', 'cast-status', 'cast-get-settings', 'cast-save-settings', 'cast-subtitle-search', 'cast-subtitle-download']; // Added browser-owned transformed views, bookmark intelligence, terminal controls, and DLNA cast
     if (validChannels.includes(channel)) {
         console.log(`[Preload] Invoking IPC on valid channel: ${channel}`); // Add log
         return ipcRenderer.invoke(channel, data);

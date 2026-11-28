@@ -52,7 +52,7 @@ export default class SettingsPanel {
         this.cancelButton?.addEventListener('click', () => this.hide());
         this.form.addEventListener('submit', (event) => this.save(event));
         this.providerInput?.addEventListener('change', () => {
-            if (this.providerInput.value === 'opencode-go') this.modelInput.value = 'opencode-go/glm-5.3-flash';
+            if (this.providerInput.value === 'opencode-go') this.modelInput.value = 'opencode-go/gpt-6-luna';
             if (this.providerInput.value === 'entrim') this.modelInput.value = 'entrim/zai-org/GLM-5.3-Flash';
             if (this.providerInput.value === 'openrouter') this.modelInput.value = 'openrouter/z-ai/glm-5.3-flash';
             this.syncProvider();

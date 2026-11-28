@@ -19,6 +19,7 @@ const closeSummaryBtn = document.getElementById('close-summary-btn'); // Added
 const downloadStatusBar = document.getElementById('download-status-bar');
 const downloadStatusList = document.getElementById('download-status-list');
 const clearDownloadsBtn = document.getElementById('clear-downloads-btn');
+const showDownloadsBtn = document.getElementById('show-downloads-btn');
 
 // State variables
 let tabNetworkState = {}; // Tracks network state per tab { tabId: boolean (true=blocked) }
@@ -30,7 +31,9 @@ const MAX_VISUAL_SIZE_BYTES = 0.1 * 1024 * 1024; // e.g., 10 MB = 100% width
 const RESET_DELAY_MS = 500; // How long the bar stays filled after a request
 let resetTimer = null; // Timer for resetting the bar
 const downloads = new Map();
+let downloadsDismissed = false;
 const MAX_VISIBLE_DOWNLOADS = 3;
+const isActiveDownload = download => ['progressing', 'retrying'].includes(download.state);
 
 const formatDownloadBytes = (bytes) => {
   const value = Number(bytes) || 0;
@@ -47,8 +50,10 @@ const getDownloadLabel = (download) => {
   if (download.state === 'completed') return `Downloaded · ${formatDownloadBytes(download.receivedBytes || download.totalBytes)}`;
   if (download.state === 'cancelled') return 'Download cancelled';
   if (download.state === 'interrupted') return 'Download interrupted';
+  if (download.state === 'retrying') return 'Connection interrupted · waiting to resume';
   if (download.totalBytes > 0) {
-    const percent = Math.min(100, Math.round((download.receivedBytes / download.totalBytes) * 100));
+    if (download.receivedBytes >= download.totalBytes) return 'Finishing download…';
+    const percent = Math.floor((download.receivedBytes / download.totalBytes) * 100);
     return `Downloading · ${percent}% · ${formatDownloadBytes(download.receivedBytes)} of ${formatDownloadBytes(download.totalBytes)}`;
   }
   return download.receivedBytes > 0
@@ -61,13 +66,14 @@ const renderDownloadStatus = () => {
 
   const visibleDownloads = [...downloads.values()]
     .sort((left, right) => {
-      const leftIsActive = left.state === 'progressing';
-      const rightIsActive = right.state === 'progressing';
+      const leftIsActive = isActiveDownload(left);
+      const rightIsActive = isActiveDownload(right);
       if (leftIsActive !== rightIsActive) return leftIsActive ? -1 : 1;
       return right.updatedAt - left.updatedAt;
     })
     .slice(0, MAX_VISIBLE_DOWNLOADS);
-  downloadStatusBar.hidden = visibleDownloads.length === 0;
+  downloadStatusBar.hidden = downloadsDismissed || visibleDownloads.length === 0;
+  if (showDownloadsBtn) showDownloadsBtn.disabled = downloads.size === 0;
   downloadStatusList.replaceChildren();
 
   visibleDownloads.forEach((download) => {
@@ -113,7 +119,7 @@ const renderDownloadStatus = () => {
   });
 
   if (clearDownloadsBtn) {
-    clearDownloadsBtn.disabled = ![...downloads.values()].some((download) => download.state !== 'progressing');
+    clearDownloadsBtn.disabled = ![...downloads.values()].some(download => !isActiveDownload(download));
   }
 };
 
@@ -121,13 +127,14 @@ const updateDownloadStatus = (payload) => {
   const id = typeof payload?.id === 'string' ? payload.id : '';
   if (!id) return;
   const current = downloads.get(id) || {};
+  if (!downloads.has(id)) downloadsDismissed = false;
   downloads.set(id, {
     ...current,
     ...payload,
     filename: String(payload.filename || current.filename || 'Download'),
     receivedBytes: Math.max(0, Number(payload.receivedBytes ?? current.receivedBytes) || 0),
     totalBytes: Math.max(0, Number(payload.totalBytes ?? current.totalBytes) || 0),
-    state: ['progressing', 'completed', 'cancelled', 'interrupted'].includes(payload.state) ? payload.state : (current.state || 'progressing'),
+    state: ['progressing', 'retrying', 'completed', 'cancelled', 'interrupted'].includes(payload.state) ? payload.state : (current.state || 'progressing'),
     updatedAt: Date.now()
   });
   renderDownloadStatus();
@@ -145,6 +152,7 @@ import TerminalPanel from './terminal-panel.js';
 import ArtifactPanel from './artifact-panel.js';
 import SettingsPanel from './settings-panel.js';
 import UpdateNotice from './update-notice.js';
+import PasswordPanel from './password-panel.js';
 import BookmarksPanel from './bookmarks-panel.js';
 import TransformedViewManager from './transformed-view-manager.js';
 import SessionFilesPanel from './session-files-panel.js';
@@ -158,6 +166,89 @@ window.workspacePanel = workspacePanel;
 document.getElementById('workspace-bar').inert = true;
 document.getElementById('controls').inert = true;
 window.tabManager = tabManager; // Make it accessible to other scripts like summarizer.js
+const pageFind = document.getElementById('page-find');
+if (pageFind) {
+  const input = document.getElementById('page-find-input');
+  const count = document.getElementById('page-find-count');
+  let target = null;
+  let requestId = null;
+  let previousQuery = '';
+
+  const clearFind = () => {
+    if (requestId !== null) {
+      try { target?.stopFindInPage('clearSelection'); } catch { /* The guest may already be gone. */ }
+    }
+    requestId = null;
+    previousQuery = '';
+    count.textContent = '';
+  };
+  const search = (forward = true) => {
+    const query = input.value;
+    if (!query.trim()) {
+      clearFind();
+      return;
+    }
+    if (!target?.isConnected) return;
+    const start = query !== previousQuery;
+    if (start) count.textContent = '';
+    try {
+      requestId = target.findInPage(query, { forward, findNext: start });
+      previousQuery = query;
+    } catch {
+      // The first dom-ready event will retry if the guest is still loading.
+      previousQuery = '';
+    }
+  };
+  const onFound = ({ result } = {}) => {
+    if (result?.requestId !== requestId || !result.finalUpdate) return;
+    count.textContent = result.matches > 0 ? `${result.activeMatchOrdinal} of ${result.matches}` : 'No matches';
+  };
+  const onNavigate = event => {
+    if (event.isMainFrame !== false && !event.isInPlace) clearFind();
+  };
+  const searchAfterLoad = () => search();
+  const closeFind = (restoreFocus = true) => {
+    if (!target) return;
+    clearFind();
+    target.removeEventListener('found-in-page', onFound);
+    target.removeEventListener('did-start-navigation', onNavigate);
+    target.removeEventListener('dom-ready', searchAfterLoad);
+    if (restoreFocus && target.isConnected) target.focus();
+    target = null;
+    pageFind.hidden = true;
+  };
+  window.electronAPI.on('find-in-page', () => {
+    const view = tabManager.getActiveWebview();
+    if (!view || tabManager.getActiveTab()?.internal) return;
+    if (view !== target) {
+      closeFind(false);
+      target = view;
+      target.addEventListener('found-in-page', onFound);
+      target.addEventListener('did-start-navigation', onNavigate);
+      target.addEventListener('dom-ready', searchAfterLoad);
+      search();
+    }
+    pageFind.hidden = false;
+    input.focus();
+    input.select();
+  });
+  window.addEventListener('tab-switched', () => {
+    if (target && target !== tabManager.getActiveWebview()) closeFind(false);
+  });
+  input.addEventListener('input', () => {
+    if (input.value !== previousQuery) search();
+  });
+  document.getElementById('page-find-previous').addEventListener('click', () => search(false));
+  document.getElementById('page-find-next').addEventListener('click', () => search());
+  document.getElementById('page-find-close').addEventListener('click', () => closeFind());
+  pageFind.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeFind();
+    else if (event.key === 'Enter' && event.target === input) search(!event.shiftKey);
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  });
+}
 let browserSessionSyncTimer = null;
 const scheduleBrowserSessionSync = () => {
   if (!workspacePanel.ready || workspacePanel.transitioning) return;
@@ -183,12 +274,17 @@ window.browserToolDispatcher = browserToolDispatcher;
 const terminalPanel = new TerminalPanel({
   onBrowserControlChange: (active) => {
     assistantController.setOpenCodeBrowserControlActive(active);
+  },
+  onOpenLink: (value) => {
+    const url = safeGuestLinkUrl(value);
+    if (url) tabManager.createTab(url, { activate: true });
   }
 });
 window.terminalPanel = terminalPanel;
 const artifactPanel = new ArtifactPanel();
 window.artifactPanel = artifactPanel;
 new UpdateNotice();
+window.passwordPanel = new PasswordPanel();
 const settingsPanel = new SettingsPanel();
 window.settingsPanel = settingsPanel;
 const bookmarksPanel = new BookmarksPanel({ historyManager, tabManager });
@@ -269,6 +365,12 @@ const loadURL = (input) => {
   console.log(`[Renderer DEBUG] trimmedInput: "${trimmedInput}"`); // DEBUG LOG
 
   const loweredInput = trimmedInput.toLowerCase();
+  const artifactId = tabManager.getArtifactId?.(trimmedInput);
+  if (artifactId) {
+    if (tabManager.getActiveTab()?.artifactId === artifactId) tabManager.reloadTab();
+    else tabManager.createTab(`browser://artifact/${artifactId}`);
+    return;
+  }
   if (loweredInput === 'browser://assistant' || loweredInput === 'assistant.html' || loweredInput === 'assistant://assistant') {
     console.log('[Renderer] Opening assistant workspace from the URL bar.');
     assistantController.openWorkspace();
@@ -376,7 +478,8 @@ window.electronAPI.on('guest-open-link', (payload) => {
 
   tabManager.createTab(url, {
     activate: payload?.activate !== false,
-    title: 'Loading…'
+    title: 'Loading…',
+    ...(sourceTab.assistantOwned && sourceTab.group && {group: sourceTab.group})
   });
 });
 
@@ -871,11 +974,20 @@ window.electronAPI.on('network-request-data', (sizeInBytes) => {
 });
 
 window.electronAPI.on('download-status', updateDownloadStatus);
+showDownloadsBtn?.addEventListener('click', () => {
+  if (toolbarMoreMenu) toolbarMoreMenu.open = false;
+  downloadsDismissed = false;
+  renderDownloadStatus();
+});
+document.getElementById('dismiss-downloads-btn')?.addEventListener('click', () => {
+  downloadsDismissed = true;
+  renderDownloadStatus();
+});
 
 if (clearDownloadsBtn) {
   clearDownloadsBtn.addEventListener('click', () => {
     [...downloads.entries()].forEach(([id, download]) => {
-      if (download.state !== 'progressing') downloads.delete(id);
+      if (!isActiveDownload(download)) downloads.delete(id);
     });
     renderDownloadStatus();
   });

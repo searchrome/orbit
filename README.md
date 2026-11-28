@@ -4,6 +4,37 @@ A customizable Electron-based browser with unique features for content control, 
 
 ## Features
 
+**Collapse all** at the top of the tabs collapses all tab groups/page sections,
+unloads their pages, and retains their saved addresses. Expand a group to load its
+first page again.
+
+### Password storage
+
+When you submit a user-entered website login, Orbit offers **Save / Not now**.
+Only **Save** writes the password to your encrypted vault. The prompt
+shows the website, username, and a fixed mask; submitted passwords stay in main-
+process memory until approved, dismissed, or expired. Saving an existing account
+updates its password. Offers follow submission; Orbit does not determine whether
+the website accepted the login. On later visits, Orbit offers the saved account with the
+password hidden; choose **Fill login** to fill it without clicking Sign in.
+
+Open **More → Passwords** to manually store or manage a website, username/email, and password.
+Website names and usernames are encrypted
+on disk along with passwords, using the operating system's secure storage; Orbit
+refuses to save without encryption. The vault is protected by your OS account, not
+a separate master password. macOS may ask you to allow Keychain access.
+
+Search, reveal, copy, edit, and delete saved logins in the dialog. Passwords stay
+masked until explicitly revealed, and revealed values disappear after 30 seconds
+or when the dialog closes. Copied passwords clear after 30 seconds only if the
+clipboard still contains that password. The vault API is not exposed to websites
+or the browser's LLM tools. **Fill page** gives the chosen login to a visible form only when the
+selected tab's origin exactly matches the saved website. It does not click Sign
+in. Cross-origin frames and fields marked `new-password` are not filled. Password values
+are excluded from the LLM selector tool. Password suggestions and capture are
+limited to top-level HTTP(S) pages and user-entered submissions. Passwords are not
+synced or exported.
+
 ### Content Control
 - **Per-Tab Network Control**: Toggle network access independently for each tab
 - **JavaScript Control**: Enable/disable JavaScript execution with automatic behavior based on user interactions
@@ -125,7 +156,7 @@ legacy open tabs are preserved when upgrading.
 
 ### OpenCode Terminal
 
-Click **Terminal** in the toolbar to open the bottom drawer. It starts an OpenCode session using the `provider/model` value in the drawer's Model setting. The selected model is saved locally and takes effect for the next session.
+Click **OpenAgent** in the toolbar to start a new session, resume a named conversation, or return to the current session. Choosing a different session stops the current terminal. Resuming uses the original workspace and its uploaded inputs. The **Sessions** button in the drawer opens the same picker. If a session is running when you click Delete, choose **Close & Delete** to stop it and remove the selected conversation. The selected model is saved locally and takes effect when you start or resume a session.
 
 The browser must have OpenCode installed and authenticated before starting a session:
 
@@ -133,20 +164,24 @@ The browser must have OpenCode installed and authenticated before starting a ses
 opencode auth login
 ```
 
-The terminal automatically gives OpenCode a local `browser` MCP server. Its tools operate the browser's visible tabs: it can list and focus tabs, navigate, read page text, search a page, and interact with page elements. The generated `browser` agent has enforced permissions: inspection and navigation tools are allowed, while closing tabs, clicks, text entry, and site searches require approval in OpenCode. Shell, file, web-fetch, and inherited MCP tools are denied for this agent. Page text is treated as untrusted content.
+The terminal automatically gives OpenCode a local `browser` MCP server. Its tools operate Orbit's visible tabs. Page inspection, navigation, tab controls, clicks, typing, and site search are available by default. Downloading an artifact still requires approval because it writes to the user's Downloads folder. Page text is treated as untrusted content.
 
-Use **New session** after changing models. **Stop** cancels queued browser work, terminates OpenCode and its owned MCP descendants, and reports a possible completed action rather than incorrectly reporting success when an in-flight click/type could not be undone. Hiding the drawer leaves the session running so it can be reopened without losing the conversation. While OpenCode is starting or running, the older Assistant workspace cannot control browser tabs.
+Use **New session** after changing models. **Close** stops OpenCode and its owned MCP processes, cancels queued browser work, and closes the drawer. The conversation remains available in history. **Hide** closes the drawer and leaves the session running. While OpenCode is starting or running, the older Assistant workspace cannot control browser tabs.
+
+Click or Ctrl/Cmd+click a web link in the OpenAgent terminal to open it in a tab in the current Orbit window.
 
 Set `OPENCODE_TERMINAL_ENABLED=false` to hide the terminal and reject terminal startup during a staged rollout.
 
-OpenCode tracks temporary research tabs per task. Its browser agent starts with
-`begin_task` and calls `complete_task` after verifying the result, before its
+OpenAgent groups each task’s research and results in a collapsible tab section
+named by the agent. Its browser agent starts with `begin_task` and calls
+`complete_task` after verifying the result, before its
 final answer. Cleanup closes only tabs opened through that task's `open_tab`
 tool. Existing tabs, artifact previews, explicitly retained results, and source
 tabs needed by live artifacts stay open. Cleanup reports retained tabs and
 failures; hiding or stopping the terminal does not trigger tab deletion.
 
 ### Special URL Bar Features
+- Press Ctrl+F (or Cmd+F on macOS) to find text in the current page. Enter moves to the next match, Shift+Enter moves to the previous one, and Esc closes search.
 - Type a search term to search with DuckDuckGo
 - Type "word!" to navigate directly to the first search result for "word"
 
@@ -458,8 +493,8 @@ variant on Intel). Copy Orbit.app to Applications and open that app directly;
 it does not require a project-path argument. Pin Orbit, rather than the
 Electron development executable, in the Dock.
 
-The packaged app uses the existing `browser` profile in Application Support.
-Optional local environment settings belong in `runtime.env` in that profile;
+The packaged app uses the existing `browser` data directory in Application Support.
+Optional local environment settings belong in `runtime.env` in that directory;
 `.env` files and credentials are excluded from the application bundle. This
 build is signed for local use; public distribution requires developer signing
 and notarization.

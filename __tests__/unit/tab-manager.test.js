@@ -639,6 +639,22 @@ describe('TabManager', () => {
     expect(tabManager.activeTabId).toBe(outside);
     expect(document.querySelectorAll('.tab-webview')).toHaveLength(1);
   });
+  test('collapse all suspends multiple groups once, preserves pages, and clears a search that would reveal them', () => {
+    const a = tabManager.createTab('https://example.com/a');
+    const b = tabManager.createTab('https://example.com/b');
+    tabManager.setTabGroup(a, 'Work'); tabManager.setTabGroup(b, 'Research');
+    tabManager.setTabSearchQuery('example');
+    const identity = () => tabManager.getSessionSnapshot().tabs.map(({id, url, title, group}) => ({id, url, title, group}));
+    const before = identity();
+    tabManager.collapseAllGroups();
+    expect(tabManager.tabSearchQuery).toBe('');
+    expect(identity()).toEqual(before);
+    expect(tabManager.getSessionSnapshot().collapsedGroups.sort()).toEqual(['Research', 'Work']);
+    expect(document.querySelectorAll('.tab-webview')).toHaveLength(0);
+    expect(tabManager.activeTabId).toBeNull();
+    tabManager.collapseAllGroups();
+    expect(identity()).toEqual(before);
+  });
   test('expanding loads only the first tab, and clicking another loads just that page', () => {
     const a = tabManager.createTab('https://example.com/a', {partition: 'persist:work'});
     const b = tabManager.createTab('https://example.com/b');

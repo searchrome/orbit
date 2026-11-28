@@ -1,10 +1,15 @@
-const { app, BrowserWindow, ipcMain, session, webContents, safeStorage, dialog, powerSaveBlocker, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, session, webContents, safeStorage, dialog, powerSaveBlocker, powerMonitor, shell, clipboard } = require('electron');
 const path = require('path');
 const { pathToFileURL } = require('node:url');
 const fs = require('fs').promises;
 const fsSync = require('fs');
 const crypto = require('crypto');
 require('./desktop-bootstrap')(app);
+const {PasswordVault} = require('./password-vault');
+const passwordVault = new PasswordVault({directory: app.getPath('userData'), secureStorage: safeStorage, clipboard});
+const PasswordLoginOffers = require('./password-login-offers');
+const passwordLoginOffers = new PasswordLoginOffers(passwordVault);
+const passwordAvailabilityChecks = new Map();
 const { JSDOM } = require('jsdom'); // Import JSDOM
 const os = require('os'); // Import os module
 const axios = require('axios'); // Added for DDG search
@@ -152,7 +157,6 @@ let openCodeService = null;
 function registerNetworkRequestMonitoring(targetSession) {
   if (!targetSession || monitoredNetworkSessions.has(targetSession)) return;
   monitoredNetworkSessions.add(targetSession);
-
   const filter = { urls: ['*://*/*'] };
   targetSession.webRequest.onBeforeRequest(filter, (details, callback) => {
     if (domainBlockingEnabled && blockedDomains.size > 0) {
@@ -216,9 +220,38 @@ function registerNetworkRequestMonitoring(targetSession) {
   });
 }
 
-function sendDownloadStatus(payload) {
-  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
-    mainWindow.webContents.send('download-status', payload);
+// Monitor every partition, including assistant tabs and future guest sessions.
+app.on('session-created', targetSession => {
+  registerNetworkRequestMonitoring(targetSession);
+  registerDownloadMonitoring(targetSession);
+});
+
+function reserveDownloadPath(directory, filename) {
+  fsSync.mkdirSync(directory, { recursive: true });
+  const safeName = filename.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^[. ]+|[. ]+$/g, '') || 'Download';
+  const { name, ext } = path.parse(safeName);
+  for (let index = 0; index < 1000; index++) {
+    const destination = path.join(directory, index ? `${name} (${index})${ext}` : safeName);
+    try {
+      const handle = fsSync.openSync(destination, 'wx', 0o600);
+      try {
+        return { destination, reserved: fsSync.fstatSync(handle) };
+      } finally {
+        fsSync.closeSync(handle);
+      }
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+  throw new Error('Could not find an available download file name.');
+}
+
+function releaseDownloadPath({ destination, reserved }) {
+  try {
+    const file = fsSync.lstatSync(destination);
+    if (file.size === 0 && file.dev === reserved.dev && file.ino === reserved.ino) fsSync.unlinkSync(destination);
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn('[Downloads] Could not remove an unused download file:', error.code);
   }
 }
 
@@ -226,8 +259,16 @@ function registerDownloadMonitoring(targetSession) {
   if (!targetSession || monitoredDownloadSessions.has(targetSession)) return;
   monitoredDownloadSessions.add(targetSession);
 
-  targetSession.on('will-download', (_event, item, sourceWebContents) => {
+  targetSession.on('will-download', (event, item, sourceWebContents) => {
+    const owner = sourceWebContents?.hostWebContents || sourceWebContents || mainWindow?.webContents;
+    const window = [...browserWindows].find(window => !window.isDestroyed() && window.webContents === owner);
+    if (!window) {
+      event.preventDefault();
+      return;
+    }
     const downloadId = `download-${nextDownloadId++}`;
+    let filename = item.getFilename() || 'Download';
+    let reservation;
     let lastProgressUpdate = 0;
 
     const buildPayload = (state) => {
@@ -235,7 +276,7 @@ function registerDownloadMonitoring(targetSession) {
       const receivedBytes = Number(item.getReceivedBytes?.()) || 0;
       return {
         id: downloadId,
-        filename: String(item.getFilename?.() || 'Download'),
+        filename,
         receivedBytes: Math.max(0, receivedBytes),
         totalBytes: Math.max(0, totalBytes),
         state,
@@ -247,12 +288,26 @@ function registerDownloadMonitoring(targetSession) {
       const now = Date.now();
       if (!force && now - lastProgressUpdate < 100) return;
       lastProgressUpdate = now;
-      sendDownloadStatus(buildPayload(state));
+      if (!owner.isDestroyed()) owner.send('download-status', buildPayload(state));
     };
 
+    try {
+      reservation = reserveDownloadPath(app.getPath('downloads'), filename);
+      filename = path.basename(reservation.destination);
+      item.setSavePath(reservation.destination);
+    } catch (error) {
+      if (reservation) releaseDownloadPath(reservation);
+      console.warn('[Downloads] Could not set the destination:', error.message);
+      report('interrupted', true);
+      event.preventDefault();
+      return;
+    }
     report('progressing', true);
-    item.on('updated', (_itemEvent, state) => report(state));
-    item.once('done', (_itemEvent, state) => report(state, true));
+    item.on('updated', (_itemEvent, state) => report(state === 'interrupted' ? 'retrying' : state, state !== 'progressing'));
+    item.once('done', (_itemEvent, state) => {
+      if (state !== 'completed') releaseDownloadPath(reservation);
+      report(state, true);
+    });
   });
 }
 
@@ -473,7 +528,7 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   console.error('[Main] Another browser instance is already running. Exiting duplicate process.');
   app.quit();
-  process.exit(0);
+  return;
 }
 
 // --- History File Path ---
@@ -639,8 +694,10 @@ async function loadBlocklist() {
 }
 
 function createWindow(namedSession = null) {
+  let closeDeadline = null;
   // Create the browser window.
   const shellWindow = new BrowserWindow({ // Assign to the outer scope variable
+    title: app.orbitReleasePreview ? 'Orbit Preview' : 'Orbit',
     icon: path.join(__dirname, 'icons/orbit.png'),
     width: 1280,
     height: 768,
@@ -656,6 +713,7 @@ function createWindow(namedSession = null) {
       additionalArguments: ['--browser-host-renderer', `--browser-host-url=${pathToFileURL(path.join(__dirname, 'index.html')).href}`],
     },
   });
+  shellWindow.on('page-title-updated', event => event.preventDefault());
 
   browserWindows.add(shellWindow);
   if (!mainWindow) mainWindow = shellWindow;
@@ -663,6 +721,16 @@ function createWindow(namedSession = null) {
   if (namedSession) windowStartupSessions.set(shellContentsId, namedSession);
 
   const trustedShellUrl = pathToFileURL(path.join(__dirname, 'index.html')).href;
+  const watchFindShortcut = contents => {
+    contents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown' || input.key?.toLowerCase() !== 'f' || input.isAutoRepeat
+          || !(input.control || input.meta) || input.alt || input.shift) return;
+      event.preventDefault();
+      shellWindow.webContents.send('find-in-page');
+    });
+  };
+  watchFindShortcut(shellWindow.webContents);
+  shellWindow.webContents.on('did-attach-webview', (_event, guest) => watchFindShortcut(guest));
   shellWindow.webContents.on('will-navigate', (event, url) => {
     if (url !== trustedShellUrl) event.preventDefault();
   });
@@ -688,6 +756,15 @@ function createWindow(namedSession = null) {
     console.log('[Main] shellWindow close event received. Requesting renderer to save open tabs.');
     // Prevent default close
     event.preventDefault();
+    if (!closeDeadline) {
+      closeDeadline = setTimeout(() => {
+        if (shellWindow.isDestroyed()) return;
+        // Keep the running journal for recovery if a crashed renderer cannot
+        // acknowledge close, rather than leaving a windowless process stuck.
+        console.warn('[Orbit] Renderer did not finish closing; retaining the recovery journal.');
+        shellWindow.destroy();
+      }, 5000);
+    }
     // Send IPC message to renderer to save open tabs
     if (shellWindow && !shellWindow.isDestroyed() && shellWindow.webContents && !shellWindow.webContents.isDestroyed()) {
       shellWindow.webContents.send('save-open-tabs');
@@ -710,6 +787,8 @@ function createWindow(namedSession = null) {
   });
 
   shellWindow.on('closed', () => {
+    clearTimeout(closeDeadline);
+    passwordLoginOffers.clearOwner(shellContentsId);
     browserWindows.delete(shellWindow);
     windowStartupSessions.delete(shellContentsId);
     windowSessionSnapshots.delete(shellContentsId);
@@ -732,8 +811,11 @@ function createWindow(namedSession = null) {
 
   // --- WebContents Lifecycle Listener (for cleanup) ---
   app.on('web-contents-created', (event, contents) => {
+    contents.on('did-navigate', () => passwordAvailabilityChecks.delete(contents.id));
     // Listen for when a webContents is destroyed (e.g., tab closed)
     contents.on('destroyed', () => {
+      passwordLoginOffers.clearTab(contents.id);
+      passwordAvailabilityChecks.delete(contents.id);
       console.log(`WebContents ${contents.id} destroyed, cleaning up network state.`);
       delete tabNetworkBlockedState[contents.id]; // Remove its network state entry
       castStreamRegistry.forgetWebContents(contents.id);
@@ -772,6 +854,86 @@ function createWindow(namedSession = null) {
 // IMPORTANT: Register handlers BEFORE app is ready and window is created
 console.log('[Main] Registering IPC handlers...'); // ADDED LOG
 
+function browserHost(handler) {
+  return (event, payload) => {
+    if (!isHostBrowserEvent(event)) throw new Error('This control is restricted to the host browser window.');
+    return handler(payload);
+  };
+}
+ipcMain.handle('password-vault-list', browserHost(() => passwordVault.list()));
+ipcMain.handle('password-vault-save', browserHost(value => passwordVault.save(value)));
+ipcMain.handle('password-vault-reveal', browserHost(value => passwordVault.reveal(value?.id)));
+ipcMain.handle('password-vault-copy', browserHost(value => passwordVault.copy(value?.id)));
+ipcMain.handle('password-login-save', (event, value) => {
+  if (!isHostBrowserEvent(event)) throw new Error('Password decisions are restricted to the browser controls.');
+  return passwordLoginOffers.save(event.sender.id, value?.token);
+});
+ipcMain.handle('password-login-dismiss', (event, value) => {
+  if (!isHostBrowserEvent(event)) throw new Error('Password decisions are restricted to the browser controls.');
+  return passwordLoginOffers.discard(event.sender.id, value?.token);
+});
+
+function passwordGuestContext(event, value) {
+  try {
+    const contents = event.sender;
+    if (passwordVault.suspended || contents.isDestroyed() || contents.getType() !== 'webview'
+      || !event.senderFrame || event.senderFrame !== contents.mainFrame) return null;
+    const url = new URL(event.senderFrame.url);
+    if (!['http:', 'https:'].includes(url.protocol) || value?.origin !== url.origin) return null;
+    const owner = contents.hostWebContents;
+    if (!isHostBrowserEvent({sender: owner})) return null;
+    return {contents, owner, origin: url.origin};
+  } catch {return null;}
+}
+ipcMain.on('password-login-submitted', (event, value) => {
+  const context = passwordGuestContext(event, value);
+  if (!context) return;
+  const offer = passwordLoginOffers.capture(context.owner.id, context.contents.id, context.origin, value);
+  if (offer) context.owner.send('password-login-offer', offer);
+});
+ipcMain.on('password-login-available', async (event, value) => {
+  const context = passwordGuestContext(event, value);
+  if (!context || Date.now() - (passwordAvailabilityChecks.get(context.contents.id) || 0) < 1500) return;
+  passwordAvailabilityChecks.set(context.contents.id, Date.now());
+  try {
+    const logins = await passwordVault.matches(context.origin);
+    if (context.contents.isDestroyed() || context.owner.isDestroyed() || passwordVault.suspended
+      || new URL(context.contents.getURL()).origin !== context.origin) return;
+    context.owner.send('password-login-options', {webContentsId: context.contents.id, website: context.origin, logins});
+  } catch {
+    // Do not interrupt website navigation with Keychain/credential errors.
+    // The Passwords dialog remains the explicit place to retry secure storage.
+  }
+});
+ipcMain.handle('password-vault-fill', async (event, value) => {
+  if (!isHostBrowserEvent(event)) throw new Error('Passwords are restricted to the host browser window.');
+  const target = Number.isInteger(value?.webContentsId) ? webContents.fromId(value.webContentsId) : null;
+  if (!target || target.isDestroyed() || target.getType() !== 'webview' || target.hostWebContents !== event.sender) {
+    throw new Error('Select a website tab before filling a login.');
+  }
+  let origin;
+  try { const url = new URL(target.getURL()); if (!['https:', 'http:'].includes(url.protocol)) throw new Error(); origin = url.origin; }
+  catch { throw new Error('Open the saved website in the selected tab before filling a login.'); }
+  const {fillLoginForm} = require('./password-autofill');
+  return passwordVault.fill(value?.id, origin, data => target.executeJavaScriptInIsolatedWorld(998, [
+    {code: `(${fillLoginForm.toString()})(${JSON.stringify(data)})`}
+  ], true));
+});
+ipcMain.handle('password-vault-delete', async (event, value) => {
+  if (!isHostBrowserEvent(event)) throw new Error('Passwords are restricted to the host browser window.');
+  const result = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+    type: 'warning', buttons: ['Cancel', 'Delete login'], defaultId: 0, cancelId: 0,
+    message: 'Delete this saved login?', detail: 'This removes it from Orbit. This cannot be undone.'
+  });
+  return result.response === 1 ? passwordVault.delete(value?.id) : {deleted: false};
+});
+function handleBrowserRequest(channel, handler) {
+  ipcMain.handle(channel, (event, payload) => {
+    if (!isHostBrowserEvent(event)) throw new Error('Network actions are restricted to the host browser window.');
+    return handler(event, payload);
+  });
+}
+
 ipcMain.on('assistant-runtime-log', (event, payload) => {
   if (event?.sender?.getType?.() !== 'window') {
     return;
@@ -790,7 +952,7 @@ const WorkspaceStore = require('./workspace-store');
 const workspaceStore = new WorkspaceStore(path.join(app.getPath('userData'), 'named-sessions.json'), snapshot => {
   const clean = sanitizeBrowserSession(snapshot);
   clean.tabs = Array.isArray(snapshot?.tabs) ? snapshot.tabs.map(sanitizeSessionTab).filter(Boolean) : [];
-  clean.tabs = clean.tabs.filter(tab => /^(https?:\/\/|about:blank$|browser:\/\/view\/)/i.test(tab.url));
+  clean.tabs = clean.tabs.filter(tab => /^(https?:\/\/|about:blank$|browser:\/\/(?:view|artifact)\/)/i.test(tab.url));
   return clean;
 });
 const AutomaticSessions = require('./automatic-sessions');
@@ -976,7 +1138,7 @@ ipcMain.handle('transformed-view-record-success', async (event, payload) => {
   return { ok: true };
 });
 
-ipcMain.handle('bookmark-enrich', async (event, payload) => {
+handleBrowserRequest('bookmark-enrich', async (event, payload) => {
   if (!isHostBrowserEvent(event)) {
     throw new Error('Bookmark enrichment is restricted to the host browser window.');
   }
@@ -991,7 +1153,7 @@ ipcMain.handle('bookmark-enrich', async (event, payload) => {
   return getBookmarkEnrichment({ url, title, content }, await getBookmarkAiOptions());
 });
 
-ipcMain.handle('bookmark-search', async (event, payload) => {
+handleBrowserRequest('bookmark-search', async (event, payload) => {
   if (!isHostBrowserEvent(event)) {
     throw new Error('Bookmark search is restricted to the host browser window.');
   }
@@ -1022,11 +1184,11 @@ ipcMain.handle('bookmark-search', async (event, payload) => {
   return { matches, searchedCount: result.records.length };
 });
 
-ipcMain.handle('opencode-terminal-get-settings', async (event) => {
+ipcMain.handle('opencode-terminal-get-settings', async (event, payload) => {
   if (!isHostBrowserEvent(event)) {
     throw new Error('OpenCode terminal settings are restricted to the host browser window.');
   }
-  return ensureOpenCodeServices().getSettings();
+  return ensureOpenCodeServices().getSettings({includeCredentials: payload?.layoutOnly !== true});
 });
 
 ipcMain.handle('opencode-terminal-save-settings', async (event, payload) => {
@@ -1036,7 +1198,7 @@ ipcMain.handle('opencode-terminal-save-settings', async (event, payload) => {
   return ensureOpenCodeServices().saveSettings(payload || {});
 });
 
-ipcMain.handle('opencode-terminal-start', async (event, payload) => {
+handleBrowserRequest('opencode-terminal-start', async (event, payload) => {
   if (!OPEN_CODE_TERMINAL_ENABLED) {
     throw new Error('OpenCode terminal is disabled by OPENCODE_TERMINAL_ENABLED.');
   }
@@ -1050,7 +1212,38 @@ ipcMain.handle('opencode-terminal-stop', async (event) => {
   if (!isHostBrowserEvent(event)) {
     throw new Error('OpenCode terminal is restricted to the host browser window.');
   }
-  return ensureOpenCodeServices().stop();
+  const openCode = ensureOpenCodeServices();
+  return openCode.queueSessionOperation(() => openCode.stop());
+});
+
+ipcMain.handle('opencode-saved-sessions-list', async event => {
+  if (!OPEN_CODE_TERMINAL_ENABLED || !isHostBrowserEvent(event)) {
+    throw new Error('Saved OpenCode sessions are restricted to the host browser window.');
+  }
+  const openCode = ensureOpenCodeServices();
+  const sessions = (await openCode.listSessions()).map(({ id, title, updated }) => ({ id, title, updated }));
+  return { sessions, running: !!openCode.process };
+});
+
+ipcMain.handle('opencode-saved-session-delete', async (event, payload) => {
+  if (!OPEN_CODE_TERMINAL_ENABLED || !isHostBrowserEvent(event)) {
+    throw new Error('Saved OpenCode sessions are restricted to the host browser window.');
+  }
+  const openCode = ensureOpenCodeServices();
+  const { title } = await openCode.requireSession(payload?.id);
+  const confirmedProcess = openCode.process;
+  const result = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+    type: 'warning',
+    message: confirmedProcess ? 'An OpenAgent session is running' : 'Delete this OpenCode conversation?',
+    detail: confirmedProcess
+      ? `Close the running session before deleting “${title}”. This permanently deletes the selected conversation.`
+      : title,
+    buttons: confirmedProcess ? ['Return', 'Close & Delete'] : ['Cancel', 'Delete'],
+    defaultId: 0,
+    cancelId: 0
+  });
+  if (result.response !== 1) return { deleted: false };
+  return openCode.deleteSession(payload.id, { confirmedProcess });
 });
 
 ipcMain.handle('opencode-session-files-list', async (event) => {
@@ -1093,6 +1286,12 @@ ipcMain.handle('opencode-artifacts-open', async (event, payload) => {
   return (await getArtifactServiceForHost()).open(payload?.id);
 });
 
+ipcMain.handle('opencode-artifact-view', async (event, id) => {
+  if (!isHostBrowserEvent(event)) throw new Error('Artifact tabs are restricted to the host browser window.');
+  const artifact = (await getArtifactServiceForHost()).view(id);
+  return { url: artifact.viewUrl, name: artifact.name };
+});
+
 ipcMain.handle('opencode-artifacts-download', async (event, payload) => {
   if (!OPEN_CODE_TERMINAL_ENABLED || !isHostBrowserEvent(event)) {
     throw new Error('Artifacts are restricted to the host browser window.');
@@ -1110,12 +1309,12 @@ ipcMain.handle('opencode-artifacts-delete', async (event, payload) => {
   return (await getArtifactServiceForHost()).remove(payload?.id);
 });
 
-ipcMain.handle('cast-discover-devices', async (event) => {
+handleBrowserRequest('cast-discover-devices', async (event) => {
   if (!isHostBrowserEvent(event)) throw new Error('Casting is restricted to the host browser window.');
   return dlnaCastManager.discoverDevices();
 });
 
-ipcMain.handle('cast-extract-video', async (event, payload) => {
+handleBrowserRequest('cast-extract-video', async (event, payload) => {
   if (!isHostBrowserEvent(event)) throw new Error('Casting is restricted to the host browser window.');
   const webContentsId = Number(payload?.webContentsId);
   const contents = Number.isInteger(webContentsId) ? webContents.fromId(webContentsId) : null;
@@ -1153,12 +1352,12 @@ ipcMain.handle('cast-save-settings', async (event, payload) => {
 // OpenSubtitles: the search is user-editable and the user picks a result; the
 // chosen file is downloaded, parsed, and staged under a one-shot token so the
 // next cast serves it beside the video like a page caption.
-ipcMain.handle('cast-subtitle-search', async (event, payload) => {
+handleBrowserRequest('cast-subtitle-search', async (event, payload) => {
   if (!isHostBrowserEvent(event)) throw new Error('Casting is restricted to the host browser window.');
   return ensureOpensubtitlesService().search(payload || {});
 });
 
-ipcMain.handle('cast-subtitle-download', async (event, payload) => {
+handleBrowserRequest('cast-subtitle-download', async (event, payload) => {
   if (!isHostBrowserEvent(event)) throw new Error('Casting is restricted to the host browser window.');
   const service = ensureOpensubtitlesService();
   const fileId = Number(payload?.fileId);
@@ -1195,7 +1394,7 @@ function endCastPowerSaveBlocker() {
   castPowerSaveBlockerId = null;
 }
 
-ipcMain.handle('cast-relay-video', async (event, payload) => {
+handleBrowserRequest('cast-relay-video', async (event, payload) => {
   if (!isHostBrowserEvent(event)) throw new Error('Casting is restricted to the host browser window.');
   if (castStartInFlight) throw new Error('A cast is already starting. Wait a few seconds, or stop it before casting again.');
   castStartInFlight = true;
@@ -1320,7 +1519,7 @@ async function startRelayCast(payload, sender = null) {
   }
 }
 
-ipcMain.handle('cast-video', async (event, payload) => {
+handleBrowserRequest('cast-video', async (event, payload) => {
   if (!isHostBrowserEvent(event)) throw new Error('Casting is restricted to the host browser window.');
   if (castStartInFlight) throw new Error('A cast is already starting. Wait a few seconds, or stop it before casting again.');
   castStartInFlight = true;
@@ -1429,7 +1628,7 @@ ipcMain.on('browser-tool-started', (event, payload) => {
   }
 });
 
-ipcMain.handle('assistant-next-action', async (event, payload) => {
+handleBrowserRequest('assistant-next-action', async (event, payload) => {
   console.log('[Main] Received assistant-next-action request.');
   if (event?.sender?.getType?.() !== 'window') {
     throw new Error('assistant-next-action is restricted to the host browser window.');
@@ -1843,7 +2042,7 @@ ipcMain.on('request-page-cleanup', async (event, webContentsId) => {
 });
 
 // --- IPC Handler for YouTube Transcript ---
-ipcMain.handle('get-youtube-transcript', async (event, videoId) => {
+handleBrowserRequest('get-youtube-transcript', async (event, videoId) => {
   if (!videoId || typeof videoId !== 'string') {
     console.error('[Main] Invalid videoId received for transcript request:', videoId);
     return { error: 'Invalid video ID provided.' }; // Return an error object
@@ -2004,19 +2203,32 @@ app.whenReady().then(async () => {
   registerDownloadMonitoring(session.fromPartition('transformed-view-source'));
   if (process.platform === 'darwin') app.dock?.setIcon(path.join(__dirname, 'icons/orbit.png'));
   createWindow();
-  void updateService.start();
+  if (!app.orbitReleasePreview) void updateService.start();
   await getArtifactServiceForHost();
   app.on('activate', function () {
     if (quitController.requested) return;
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    revealBrowserWindow();
   });
+  powerMonitor.on('shutdown', event => {
+    event.preventDefault();
+    app.quit();
+  });
+  powerMonitor.on('lock-screen', () => {
+    passwordVault.suspend();
+    passwordLoginOffers.clear();
+    for (const window of browserWindows) if (!window.isDestroyed()) window.webContents.send('password-vault-hide');
+  });
+  powerMonitor.on('unlock-screen', () => passwordVault.resume());
 });
 
 async function shutdownOpenCodeRuntime() {
+  passwordLoginOffers.clear();
+  passwordVault.clearCopiedPassword();
   updateService.stop();
   cancelAllBrowserToolRequests('browser_closed', 'The browser is closing.');
   endCastPowerSaveBlocker();
   const results = await Promise.allSettled([
+    passwordVault.pending.finally(() => passwordVault.clearCopiedPassword()),
     Promise.resolve().then(() => openCodeService?.dispose()),
     Promise.resolve().then(() => browserRemoteService?.stop()),
     Promise.resolve().then(() => artifactService?.stop()),
@@ -2034,18 +2246,19 @@ const quitController = new DesktopQuitController({
   shutdown: shutdownOpenCodeRuntime
 });
 
+function revealBrowserWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createWindow();
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  app.dock?.show();
+  app.focus({steal: true});
+  mainWindow.focus();
+}
+
 if (gotSingleInstanceLock) {
   app.on('second-instance', () => {
     if (quitController.requested) return;
-    // Focus existing window instead of allowing another full app boot.
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      createWindow();
-      return;
-    }
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    revealBrowserWindow();
   });
 }
 

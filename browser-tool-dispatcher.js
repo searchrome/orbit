@@ -271,6 +271,25 @@ export default class BrowserToolDispatcher {
         this.taskTabs = new Map();
     }
 
+    taskFor(args) {
+        if (typeof args._taskId !== 'string' || !args._taskId || args._taskId.length > 200) return null;
+        let task = this.taskTabs.get(args._taskId);
+        if (!task) {
+            const name = typeof args._taskName === 'string' ? args._taskName : '';
+            const base = name.trim().replace(/\s+/g, ' ').slice(0, 60) || 'OpenAgent task';
+            const existing = new Set(this.browserTools.tabManager.getTabGroups());
+            for (const current of this.taskTabs.values()) existing.add(current.group);
+            let group = base;
+            for (let index = 2; existing.has(group); index++) {
+                const suffix = ` (${index})`;
+                group = base.slice(0, 60 - suffix.length) + suffix;
+            }
+            task = { group, tabs: new Set() };
+            this.taskTabs.set(args._taskId, task);
+        }
+        return task;
+    }
+
     async executeBatchRead(rawArgs, execution = {}) {
         const rawRequests = rawArgs?.requests;
         if (!Array.isArray(rawRequests) || rawRequests.length === 0 || rawRequests.length > MAX_BATCH_READ_ITEMS) {
@@ -379,6 +398,7 @@ export default class BrowserToolDispatcher {
                 if (url.error) return error(url.error);
                 const safeUrl = normalizeBrowserToolUrl(url.value);
                 if (!safeUrl) return error('Browser tools allow only HTTP, HTTPS, or about:blank URLs.', 'unsafe_url_scheme');
+                const task = this.taskFor(args);
                 const result = this.browserTools.openTab({
                     url: safeUrl,
                     activate: args.activate !== false,
@@ -386,21 +406,19 @@ export default class BrowserToolDispatcher {
                     assistantOwned: true,
                     role: 'browser',
                     hidden: false,
-                    trackHistory: true
+                    trackHistory: true,
+                    ...(task && {group: task.group})
                 });
-                if (result?.ok !== false && typeof args._taskId === 'string' && args._taskId.length <= 200) {
+                if (task && result?.ok !== false) {
                     const tab = this.browserTools.getTab(result?.id);
-                    if (tab) {
-                        if (!this.taskTabs.has(args._taskId)) this.taskTabs.set(args._taskId, new Set());
-                        this.taskTabs.get(args._taskId).add(tab);
-                    }
+                    if (tab) task.tabs.add(tab);
                 }
                 return normalizeResult(result);
             }
             case 'cleanup_task_tabs': {
                 const task = stringValue(args.taskId, 'taskId', 200);
                 if (task.error) return error(task.error);
-                const owned = this.taskTabs.get(task.value) || new Set();
+                const owned = this.taskTabs.get(task.value)?.tabs || new Set();
                 const keep = new Set(Array.isArray(args.keepTabIds) ? args.keepTabIds : []);
                 const sources = new Set((Array.isArray(args.protectedUrls) ? args.protectedUrls : []).map(url => normalizeBrowserToolUrl(url) || url));
                 const closedTabIds = [], keptTabs = [], failedTabIds = [];
@@ -618,7 +636,8 @@ export default class BrowserToolDispatcher {
                 if (!this.transformedViews) return error('Transformed views are unavailable.', 'feature_unavailable');
                 const id = stringValue(args.id, 'id', 80);
                 if (id.error) return error(id.error);
-                return { ok: true, data: { tabId: await this.transformedViews.open(id.value) } };
+                const task = this.taskFor(args);
+                return { ok: true, data: { tabId: await this.transformedViews.open(id.value, task ? {group: task.group} : undefined) } };
             }
             case 'refresh_transformed_view': {
                 if (!this.transformedViews) return error('Transformed views are unavailable.', 'feature_unavailable');

@@ -782,6 +782,14 @@ describe('BrowserTools compact selector extraction', () => {
         return new BrowserTools(createTabManager(tab));
     }
 
+    test('does not return password values or password value attributes to LLM tools', async () => {
+        document.body.innerHTML = '<div><input type="password" value="secret-value"><input type="text" autocomplete="current-password" value="revealed-secret"></div>';
+        const tools = createSelectorTools();
+        const result = await tools.querySelectorAll({tabId: 'tab-compact', selector: 'input', fields: ['value', 'html']});
+        expect(JSON.stringify(result)).not.toContain('secret-value');
+        expect(JSON.stringify(result)).not.toContain('revealed-secret');
+        expect(result.items.every(item => item.value === null)).toBe(true);
+    });
     test('bounds selected results and provides a deterministic continuation offset', async () => {
         document.body.innerHTML = `
             <a class="result" href="/one">first matching result</a>

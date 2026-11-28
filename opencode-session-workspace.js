@@ -44,6 +44,19 @@ class OpenCodeSessionWorkspace {
         return { id, root, inputDirectory, startedAt: Date.now() };
     }
 
+    fromDirectory(directory) {
+        if (typeof directory !== 'string' || !path.isAbsolute(directory)) return null;
+        const inputDirectory = path.resolve(directory);
+        const root = path.dirname(inputDirectory);
+        const id = path.basename(root);
+        if (inputDirectory === path.join(this.app.getPath('userData'), 'opencode-browser-workspace')) {
+            return { id: 'legacy-workspace', root: inputDirectory, workspace: inputDirectory, inputDirectory: path.join(inputDirectory, 'inputs') };
+        }
+        if (path.dirname(root) !== this.directory || path.basename(inputDirectory) !== 'inputs'
+            || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return null;
+        return { id, root, inputDirectory };
+    }
+
     async list(session) {
         if (!session?.inputDirectory) throw new Error('Start a new OpenCode session before uploading files.');
         const entries = await fs.promises.readdir(session.inputDirectory, { withFileTypes: true });

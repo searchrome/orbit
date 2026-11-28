@@ -21,6 +21,14 @@ function loadPreload({file = 'preload.js', href = hostUrl, argv = hostArgs, isMa
 }
 
 describe('host and guest preload separation', () => {
+  test.each(['password-login-save', 'password-login-dismiss', 'password-vault-list', 'password-vault-save', 'password-vault-reveal', 'password-vault-copy', 'password-vault-fill', 'password-vault-delete'])(
+    'allows password storage channel %s only through the trusted host bridge', async channel => {
+      const host = loadPreload();
+      await expect(host.window.electronAPI.invoke(channel, {})).resolves.toBe('result');
+      expect(loadPreload({href: 'https://example.com'}).window.electronAPI).toBeUndefined();
+      expect(loadPreload({isMainFrame: false}).window.electronAPI).toBeUndefined();
+    }
+  );
   test.each(['workspace-autosave', 'workspace-switch', 'workspace-rename', 'workspace-delete', 'assistant-next-action', 'cast-extract-video', 'updates-get-state', 'updates-dismiss', 'updates-open-download'])(
     'allows %s only in the trusted application document', async channel => {
       const host = loadPreload();

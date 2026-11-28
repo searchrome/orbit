@@ -4,13 +4,18 @@ describe('OpenCode task boundaries', () => {
   test('tags only task-opened tabs and rotates ownership after completion', async () => {
     const bridge = jest.fn().mockResolvedValue({ok: true});
     const tasks = new BrowserTaskLifecycle(bridge);
-    await tasks.begin();
+    await tasks.begin({name: 'Product research'});
     await tasks.open({url: 'https://example.com'});
     const first = bridge.mock.calls[0][1]._taskId;
+    expect(bridge.mock.calls[0][1]._taskName).toBe('Product research');
+    const openArtifact = jest.fn().mockResolvedValue({ok: true});
+    await tasks.withTask({id: 'report'}, openArtifact);
+    expect(openArtifact).toHaveBeenCalledWith({id: 'report', _taskId: first, _taskName: 'Product research'});
     await tasks.complete({keepTabIds: ['result']});
     expect(bridge).toHaveBeenCalledWith('cleanup_task_tabs', {taskId: first, keepTabIds: ['result']});
     await tasks.open({url: 'https://example.org'});
     expect(bridge.mock.calls[2][1]._taskId).not.toBe(first);
+    expect(bridge.mock.calls[2][1]._taskName).toBeNull();
   });
   test('completion waits for pending opens and failed cleanup can be retried', async () => {
     let finishOpen;

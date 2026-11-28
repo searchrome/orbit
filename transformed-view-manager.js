@@ -72,7 +72,7 @@ export default class TransformedViewManager {
         return window.electronAPI.invoke('transformed-view-update', input);
     }
 
-    async open(viewId, { title } = {}) {
+    async open(viewId, { title, group } = {}) {
         const view = await window.electronAPI.invoke('transformed-view-get', { id: viewId });
         const existing = this.tabManager.tabs.find((tab) => tab.role === 'transformed' && tab.viewId === view.id);
         if (existing) {
@@ -84,7 +84,8 @@ export default class TransformedViewManager {
         return this.tabManager.createTab(`browser://view/${view.id}`, {
             title: title || view.name,
             role: 'transformed',
-            trackHistory: false
+            trackHistory: false,
+            group
         });
     }
 

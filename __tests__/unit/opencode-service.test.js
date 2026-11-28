@@ -37,9 +37,43 @@ describe('OpenCodeService browser agent configuration', () => {
     };
   }
 
+  test('resumes a saved Orbit session in its original input folder and scopes deletion to this profile', async () => {
+    const service = createService({
+      getBrowserRemoteConnection: async () => ({ url: 'http://127.0.0.1:12345/tool', token: 'test' })
+    });
+    const workspace = await service.sessionWorkspace.create();
+    await fs.writeFile(path.join(workspace.inputDirectory, 'input.txt'), 'saved input');
+    service.sessionCommand = jest.fn(async args => args[0] === 'list' ? JSON.stringify([
+      { id: 'ses_recover', title: 'Saved conversation', updated: 123, directory: workspace.inputDirectory },
+      { id: 'ses_external', title: 'Outside Orbit', directory: path.join(userDataPath, 'elsewhere') }
+    ]) : '');
+    const child = { onData: jest.fn(), onExit: jest.fn() };
+    service.createTerminal = jest.fn(() => child);
+    await expect(service.deleteSession('ses_external')).rejects.toThrow('no longer exists');
+    const result = await service.start({ resumeId: 'ses_recover' });
+    expect(result.session.id).toBe('ses_recover');
+    expect(service.createTerminal.mock.calls[0][1].slice(-2)).toEqual(['--session', 'ses_recover']);
+    expect(service.createTerminal.mock.calls[0][2].cwd).toBe(workspace.inputDirectory);
+    expect((await service.listUploadedFiles()).files[0].name).toBe('input.txt');
+    await expect(service.deleteSession('ses_recover')).rejects.toThrow('running session changed');
+    service.signalProcessTree = jest.fn(() => queueMicrotask(() => service.handleProcessExit(child, { exitCode: 0 })));
+    await expect(service.deleteSession('ses_recover', { confirmedProcess: child })).resolves.toEqual({ deleted: true, closedSession: true });
+    expect(service.signalProcessTree).toHaveBeenCalledWith(child, 'SIGTERM');
+    expect(service.sessionCommand).toHaveBeenLastCalledWith(['delete', 'ses_recover']);
+    expect(await fs.readFile(path.join(workspace.inputDirectory, 'input.txt'), 'utf8')).toBe('saved input');
+  });
+
+  test('initial terminal layout does not access secure storage or decrypt credentials', async () => {
+    const secretStorage = createSecretStorage();
+    const service = createService({secretStorage});
+    expect(await service.getSettings({includeCredentials: false})).toMatchObject({model: service.defaultSettings.model});
+    expect(secretStorage.isEncryptionAvailable).not.toHaveBeenCalled();
+    expect(secretStorage.decryptString).not.toHaveBeenCalled();
+  });
+
   test('denies inherited tools and permits only explicit browser actions', async () => {
     const service = createService();
-    expect(service.defaultSettings.model).toBe('opencode-go/glm-5.3-flash');
+    expect(service.defaultSettings.model).toBe('opencode-go/gpt-6-luna');
     const remoteConnection = {
       url: 'http://127.0.0.1:12345/tool',
       token: 'test-token'
@@ -89,6 +123,7 @@ describe('OpenCodeService browser agent configuration', () => {
     expect(permissions.browser_navigate_tab).toBe('allow');
     expect(permissions.browser_click_element).toBe('allow');
     expect(permissions.browser_type_into).toBe('allow');
+    expect(permissions.browser_search_site).toBe('allow');
     expect(permissions.browser_close_tab).toBe('allow');
     expect(permissions.browser_begin_task).toBe('allow');
     expect(permissions.browser_complete_task).toBe('allow');
@@ -98,12 +133,18 @@ describe('OpenCodeService browser agent configuration', () => {
   test('migrates only the prior built-in model default', async () => {
     const service = createService();
     await fs.writeFile(service.settingsPath, JSON.stringify({ model: 'openai/gpt-5.4-mini' }));
-    await expect(service.getSettings()).resolves.toMatchObject({ model: 'opencode-go/glm-5.3-flash' });
+    await expect(service.getSettings()).resolves.toMatchObject({ model: 'opencode-go/gpt-6-luna' });
 
     await fs.writeFile(service.settingsPath, JSON.stringify({ model: 'z-ai/glm-5.3-flash' }));
-    await expect(service.getSettings()).resolves.toMatchObject({ model: 'opencode-go/glm-5.3-flash' });
+    await expect(service.getSettings()).resolves.toMatchObject({ model: 'opencode-go/gpt-6-luna' });
 
     await fs.writeFile(service.settingsPath, JSON.stringify({ model: 'openrouter/z-ai/glm-5.3-flash' }));
+    await expect(service.getSettings()).resolves.toMatchObject({ model: 'opencode-go/gpt-6-luna' });
+
+    await fs.writeFile(service.settingsPath, JSON.stringify({ model: 'opencode-go/glm-5.3-flash' }));
+    await expect(service.getSettings()).resolves.toMatchObject({ model: 'opencode-go/gpt-6-luna' });
+
+    await service.saveSettings({ model: 'opencode-go/glm-5.3-flash' });
     await expect(service.getSettings()).resolves.toMatchObject({ model: 'opencode-go/glm-5.3-flash' });
 
     await fs.writeFile(service.settingsPath, JSON.stringify({ model: 'relace/fp4' }));
